@@ -93,6 +93,8 @@ export interface Projectile {
   maxLife: number;
   color: string;
   pierce: number;
+  homing: number;
+  grazed: boolean;
 }
 
 export class ProjectilePool {
@@ -118,6 +120,8 @@ export class ProjectilePool {
         maxLife: 1,
         color: '#f8fafc',
         pierce: 0,
+        homing: 0,
+        grazed: false,
       };
     }
   }
@@ -133,7 +137,8 @@ export class ProjectilePool {
     maxLife: number,
     color: string,
     pierce = 0,
-    reflected = false
+    reflected = false,
+    homing = 0
   ): void {
     // Prefer an inactive slot before overwriting oldest
     for (let n = 0; n < this.capacity; n++) {
@@ -141,13 +146,13 @@ export class ProjectilePool {
       const item = this.items[idx];
       if (!item.active) {
         this.cursor = (idx + 1) % this.capacity;
-        this.assign(item, fromPlayer, x, y, vx, vy, radius, damage, maxLife, color, pierce, reflected);
+        this.assign(item, fromPlayer, x, y, vx, vy, radius, damage, maxLife, color, pierce, reflected, homing);
         return;
       }
     }
     const fallback = this.items[this.cursor];
     this.cursor = (this.cursor + 1) % this.capacity;
-    this.assign(fallback, fromPlayer, x, y, vx, vy, radius, damage, maxLife, color, pierce, reflected);
+    this.assign(fallback, fromPlayer, x, y, vx, vy, radius, damage, maxLife, color, pierce, reflected, homing);
   }
 
   private assign(
@@ -162,7 +167,8 @@ export class ProjectilePool {
     maxLife: number,
     color: string,
     pierce: number,
-    reflected: boolean
+    reflected: boolean,
+    homing: number
   ): void {
     item.active = true;
     item.fromPlayer = fromPlayer;
@@ -177,6 +183,8 @@ export class ProjectilePool {
     item.maxLife = maxLife;
     item.color = color;
     item.pierce = pierce;
+    item.homing = homing;
+    item.grazed = false;
   }
 
   clear(): void {

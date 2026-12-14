@@ -1,4 +1,16 @@
 import { SoundSynth } from './audio';
+import { type AudioPrefs } from './musicCatalog';
+import {
+  CosmicEnvironmentSelector,
+  type BackdropPreference,
+  type CosmicEnvironmentDef,
+} from './cosmicEnvironments';
+import {
+  DEFAULT_KEYBINDINGS,
+  isBoundControlCode,
+  sanitizeKeybindings,
+  type KeyBindings,
+} from './controls';
 import {
   AfterimagePool,
   CalloutPool,
@@ -10,28 +22,42 @@ import {
 import {
   ARENA_HEIGHT,
   ARENA_WIDTH,
+  CHALLENGE_CLEAR_BONUS_POINTS,
   COMBO_DECAY_SECONDS,
+  DEFAULT_SKIN_CHALLENGE_ID,
   MAX_COMBO,
   buildWavePlan,
   calculateKillScore,
   clampToArena,
   computePlayerStats,
+  createDynamicDifficultyState,
   createInitialUpgrades,
   getDifficultyDef,
+  getDynamicDifficultyMultipliers,
   getLevelById,
   getLevelForWave,
+  getSkinById,
   pickEnemyArchetype,
   pickUpgradeChoices,
+  resolveFlightRunConfig,
   segmentCircleIntersect,
+  updateDynamicDifficulty,
 } from './rules';
+import { drawPilotCraft } from './shipRenderer';
 import type {
+  ChallengeId,
   Difficulty,
   EnemyKind,
+  GameMode,
   GamePhase,
   HudSnapshot,
   LevelId,
+  MultiplayerSnapshot,
+  NetPilotState,
+  PilotInputPayload,
   PlayerStats,
   RunSummary,
+  SkinId,
   UpgradeDef,
   UpgradeId,
 } from './types';
@@ -110,22 +136,17 @@ interface TitleGlider {
   color: string;
 }
 
-interface BgStar {
-  x: number;
-  y: number;
-  size: number;
-  depth: number;
-  alpha: number;
-  warm: boolean;
-}
-
 export interface EngineCallbacks {
   onHudChange: (snapshot: HudSnapshot) => void;
   onRunEnd: (summary: RunSummary) => void;
   onEnemyDefeated?: (isBoss: boolean, combo: number, score: number) => void;
   onShotReflected?: (score: number) => void;
+  onCloseCall?: (bonusPoints: number, score: number) => void;
+  onPointsEarned?: (deltaPoints: number, syncNow?: boolean) => void;
   onWaveCleared?: (wave: number, perfect: boolean, score: number) => void;
   onToggleAchievements?: () => void;
+  onSendInput?: (input: PilotInputPayload) => void;
+  onSelectCoopUpgrade?: (id: UpgradeId) => void;
 }
 
 const BEST_SCORE_KEY = 'solar_wing_best_score_v1';
@@ -173,20 +194,42 @@ export class SolarWingEngine {
   private resizeObserver: ResizeObserver | null = null;
   private rafId = 0;
   private lastTimestamp = 0;
-  private horizonGrad: CanvasGradient | null = null;
   private vignetteGrad: CanvasGradient | null = null;
   private needsFrozenRender = true;
 
   // Game State Machine
   private phase: GamePhase = 'title';
   private outcome: 'victory' | 'defeat' | null = null;
+  private mode: GameMode = 'solo';
   private difficulty: Difficulty = 'standard';
+  private normalDifficulty: Difficulty = 'standard';
+  private challengeActive = false;
   private selectedLevelId: LevelId = 1;
   private activeLevelId: LevelId = 1;
   private targetVictoryWave = 3;
   private endlessMode = false;
   private modalOpen = false;
   private autoFire = false;
+
+  // Multiplayer Sync State
+  private coopRoomCode: string | null = null;
+  private coopLocalPilotId: string | null = null;
+  private coopPilots = new Map<string, NetPilotState & { targetX: number; targetY: number; targetAngle: number; prevDash: number; hitFlash: number }>();
+  private coopEnemyTargets = new Map<number, { tx: number; ty: number; tangle: number }>();
+  private coopProjTargets = new Map<number, { id: number; fromPlayer: boolean; x: number; y: number; tx: number; ty: number; vx: number; vy: number; radius: number; color: string; reflected: boolean }>();
+  private coopPickups: Array<{ id: number; kind: 'orb' | 'repair'; x: number; y: number; tx: number; ty: number }> = [];
+  private coopBossName: string | null = null;
+  private coopBossHp = 0;
+  private coopBossMaxHp = 0;
+  private coopEnemiesRemaining = 0;
+  private coopWaitingUpgrade = false;
+  private coopMenuOpen = false;
+  private lastInputSendTime = 0;
+  private pendingNetDash = false;
+  private pendingNetNova = false;
+  private coopLocalAlive = true;
+  private coopDynamicTier = 0;
+  private coopDynamicStreakSeconds = 0;
 
   // Pools & Spatial Grid (Zero-GC)
   private particles = new ParticlePool(1800);
@@ -218,17 +261,24 @@ export class SolarWingEngine {
     color: '#f59e0b',
   }));
 
-  // Background parallax stars
-  private stars: BgStar[] = [];
+  // Dynamic cosmic environment selector
+  private cosmicEnv = new CosmicEnvironmentSelector(1, ARENA_WIDTH + 900, ARENA_HEIGHT + 900);
+  private preferredBackdrop: BackdropPreference = 'auto';
   private titleGliders: TitleGlider[] = [];
 
   // Input State
+  private keybindings: KeyBindings = { ...DEFAULT_KEYBINDINGS };
   private keysHeld = new Set<string>();
   private mouseScreenX = 0;
   private mouseScreenY = 0;
   private mouseDown = false;
   private dashBuffer = 0;
   private novaBuffer = 0;
+  private touchMoveX = 0;
+  private touchMoveY = 0;
+  private touchFiring = false;
+  private lastAimMode: 'mouse' | 'touch' | 'joystick' = 'mouse';
+  private canvasAimTouchId: number | null = null;
 
   // Camera & Juice
   private camX = 0;
@@ -241,7 +291,7 @@ export class SolarWingEngine {
 
   // Player State
   private upgrades: Record<UpgradeId, number> = createInitialUpgrades();
-  private stats: PlayerStats = computePlayerStats(this.upgrades, this.difficulty);
+  private stats: PlayerStats = computePlayerStats(this.upgrades, this.difficulty, 'solar_default');
   private player = {
     x: 0,
     y: 0,
@@ -275,18 +325,23 @@ export class SolarWingEngine {
   private waveClearDelay = 0;
   private upgradeChoices: UpgradeDef[] = [];
 
-  // Metrics
+  // Metrics & Cosmetics
+  private equippedSkin: SkinId = 'solar_default';
   private score = 0;
   private bestScore = 0;
+  private creditedRunScore = 0;
   private combo = 1;
   private comboTimer = 0;
   private enemiesDefeated = 0;
   private shotsReflected = 0;
+  private closeCalls = 0;
+  private closeCallCooldown = 0;
   private runElapsed = 0;
   private damageTaken = 0;
   private waveDamageTaken = 0;
   private lastDamageSource = 'Crimson Skirmisher';
   private botScore = 0;
+  private dynamicState = createDynamicDifficultyState();
 
   // Throttled HUD tracking
   private lastHudEmitTime = 0;
@@ -305,6 +360,7 @@ export class SolarWingEngine {
     this.canvas.style.width = '100%';
     this.canvas.style.height = '100%';
     this.canvas.style.display = 'block';
+    this.canvas.style.touchAction = 'none';
     this.canvas.setAttribute('data-testid', 'game-canvas');
     this.canvas.tabIndex = 0;
     this.container.appendChild(this.canvas);
@@ -348,8 +404,10 @@ export class SolarWingEngine {
     this.modalOpen = open;
     if (open) {
       this.clearInputs();
-      this.stopLoop();
-    } else if (this.phase === 'title' || this.phase === 'playing') {
+      if (this.mode === 'solo') {
+        this.stopLoop();
+      }
+    } else if (this.phase === 'title' || this.phase === 'playing' || this.mode === 'coop') {
       this.ensureLoopRunning();
     }
   }
@@ -379,17 +437,7 @@ export class SolarWingEngine {
   }
 
   private initBackdrop(): void {
-    this.stars = [];
-    for (let i = 0; i < 190; i++) {
-      this.stars.push({
-        x: (Math.random() - 0.5) * (ARENA_WIDTH + 900),
-        y: (Math.random() - 0.5) * (ARENA_HEIGHT + 900),
-        size: 1 + Math.random() * 2.2,
-        depth: 0.25 + Math.random() * 0.55,
-        alpha: 0.18 + Math.random() * 0.5,
-        warm: Math.random() < 0.35,
-      });
-    }
+    this.applyBackdrop(this.selectedLevelId, true);
 
     const gliderColors = ['#f59e0b', '#38bdf8', '#f8fafc', '#fb7185', '#fbbf24', '#34d399'];
     this.titleGliders = [];
@@ -418,6 +466,10 @@ export class SolarWingEngine {
     this.canvas.addEventListener('mousemove', this.onMouseMove);
     this.canvas.addEventListener('mousedown', this.onMouseDown);
     window.addEventListener('mouseup', this.onMouseUp);
+    this.canvas.addEventListener('touchstart', this.onCanvasTouchStart, { passive: false });
+    this.canvas.addEventListener('touchmove', this.onCanvasTouchMove, { passive: false });
+    window.addEventListener('touchend', this.onCanvasTouchEnd);
+    window.addEventListener('touchcancel', this.onCanvasTouchEnd);
     this.canvas.addEventListener('contextmenu', this.onContextMenu);
   }
 
@@ -432,9 +484,13 @@ export class SolarWingEngine {
     this.canvas.removeEventListener('mousemove', this.onMouseMove);
     this.canvas.removeEventListener('mousedown', this.onMouseDown);
     window.removeEventListener('mouseup', this.onMouseUp);
+    this.canvas.removeEventListener('touchstart', this.onCanvasTouchStart);
+    this.canvas.removeEventListener('touchmove', this.onCanvasTouchMove);
+    window.removeEventListener('touchend', this.onCanvasTouchEnd);
+    window.removeEventListener('touchcancel', this.onCanvasTouchEnd);
     this.canvas.removeEventListener('contextmenu', this.onContextMenu);
 
-    this.sound.suspend();
+    this.sound.destroy();
     if (this.canvas.parentElement === this.container) {
       this.container.removeChild(this.canvas);
     }
@@ -449,7 +505,7 @@ export class SolarWingEngine {
     this.canvas.width = Math.floor(this.width * this.dpr);
     this.canvas.height = Math.floor(this.height * this.dpr);
 
-    this.rebuildHorizonGrad();
+    this.cosmicEnv.resize(this.width, this.height, this.dpr);
 
     const vGrad = this.ctx.createRadialGradient(
       this.width * 0.5,
@@ -473,21 +529,6 @@ export class SolarWingEngine {
     }
   }
 
-  private rebuildHorizonGrad(): void {
-    const level = getLevelById(this.phase === 'title' ? this.selectedLevelId : this.activeLevelId);
-    const hGrad = this.ctx.createRadialGradient(
-      this.width * 0.52,
-      this.height * 0.45,
-      40,
-      this.width * 0.52,
-      this.height * 0.45,
-      Math.max(this.width, this.height) * 0.72
-    );
-    hGrad.addColorStop(0, level.horizonColor);
-    hGrad.addColorStop(1, 'rgba(11, 17, 30, 0)');
-    this.horizonGrad = hGrad;
-  }
-
   private screenToWorld(clientX: number, clientY: number): { x: number; y: number } {
     const rect = this.canvas.getBoundingClientRect();
     const sx = clientX - rect.left;
@@ -501,6 +542,10 @@ export class SolarWingEngine {
   private clearInputs(): void {
     this.keysHeld.clear();
     this.mouseDown = false;
+    this.touchMoveX = 0;
+    this.touchMoveY = 0;
+    this.touchFiring = false;
+    this.canvasAimTouchId = null;
     this.dashBuffer = 0;
     this.novaBuffer = 0;
   }
@@ -516,6 +561,7 @@ export class SolarWingEngine {
   };
 
   private onMouseMove = (e: MouseEvent): void => {
+    this.lastAimMode = 'mouse';
     const rect = this.canvas.getBoundingClientRect();
     this.mouseScreenX = e.clientX - rect.left;
     this.mouseScreenY = e.clientY - rect.top;
@@ -523,6 +569,7 @@ export class SolarWingEngine {
 
   private onMouseDown = (e: MouseEvent): void => {
     this.sound.unlock();
+    this.lastAimMode = 'mouse';
     const rect = this.canvas.getBoundingClientRect();
     this.mouseScreenX = e.clientX - rect.left;
     this.mouseScreenY = e.clientY - rect.top;
@@ -533,6 +580,9 @@ export class SolarWingEngine {
       this.mouseDown = true;
     } else if (e.button === 2) {
       this.dashBuffer = 0.13;
+      if (this.mode === 'coop') {
+        this.pendingNetDash = true;
+      }
     }
   };
 
@@ -542,9 +592,106 @@ export class SolarWingEngine {
     }
   };
 
+  private onCanvasTouchStart = (e: TouchEvent): void => {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    if (this.canvasAimTouchId === null && e.changedTouches.length > 0) {
+      const t = e.changedTouches[0];
+      this.canvasAimTouchId = t.identifier;
+      this.lastAimMode = 'touch';
+      const rect = this.canvas.getBoundingClientRect();
+      this.mouseScreenX = t.clientX - rect.left;
+      this.mouseScreenY = t.clientY - rect.top;
+    }
+  };
+
+  private onCanvasTouchMove = (e: TouchEvent): void => {
+    if (this.canvasAimTouchId === null) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      const t = e.changedTouches[i];
+      if (t.identifier === this.canvasAimTouchId) {
+        e.preventDefault();
+        this.lastAimMode = 'touch';
+        const rect = this.canvas.getBoundingClientRect();
+        this.mouseScreenX = t.clientX - rect.left;
+        this.mouseScreenY = t.clientY - rect.top;
+        break;
+      }
+    }
+  };
+
+  private onCanvasTouchEnd = (e: TouchEvent): void => {
+    if (this.canvasAimTouchId === null) return;
+    for (let i = 0; i < e.changedTouches.length; i++) {
+      if (e.changedTouches[i].identifier === this.canvasAimTouchId) {
+        this.canvasAimTouchId = null;
+        if (Math.hypot(this.touchMoveX, this.touchMoveY) > 0.05 || this.touchFiring) {
+          this.lastAimMode = 'joystick';
+        }
+        break;
+      }
+    }
+  };
+
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
   };
+
+  private isDashTriggerCode(code: string): boolean {
+    return (
+      code === this.keybindings.dash ||
+      (!isBoundControlCode(this.keybindings, code) && (code === 'ShiftLeft' || code === 'ShiftRight'))
+    );
+  }
+
+  private isNovaTriggerCode(code: string): boolean {
+    return (
+      code === this.keybindings.nova ||
+      (!isBoundControlCode(this.keybindings, code) && code === 'KeyE')
+    );
+  }
+
+  private getMovementAxes(): { ix: number; iy: number; len: number } {
+    const kb = this.keybindings;
+    let ix = 0;
+    let iy = 0;
+    const up =
+      this.keysHeld.has(kb.moveUp) ||
+      (!isBoundControlCode(kb, 'ArrowUp') && this.keysHeld.has('ArrowUp'));
+    const down =
+      this.keysHeld.has(kb.moveDown) ||
+      (!isBoundControlCode(kb, 'ArrowDown') && this.keysHeld.has('ArrowDown'));
+    const left =
+      this.keysHeld.has(kb.moveLeft) ||
+      (!isBoundControlCode(kb, 'ArrowLeft') && this.keysHeld.has('ArrowLeft'));
+    const right =
+      this.keysHeld.has(kb.moveRight) ||
+      (!isBoundControlCode(kb, 'ArrowRight') && this.keysHeld.has('ArrowRight'));
+    if (up) iy -= 1;
+    if (down) iy += 1;
+    if (left) ix -= 1;
+    if (right) ix += 1;
+    const keyLen = Math.hypot(ix, iy);
+    if (keyLen > 0) {
+      ix /= keyLen;
+      iy /= keyLen;
+    }
+
+    const touchLen = Math.hypot(this.touchMoveX, this.touchMoveY);
+    if (touchLen > 0.04) {
+      ix += this.touchMoveX;
+      iy += this.touchMoveY;
+      const combinedLen = Math.hypot(ix, iy);
+      if (combinedLen > 1) {
+        ix /= combinedLen;
+        iy /= combinedLen;
+        return { ix, iy, len: 1 };
+      }
+      return { ix, iy, len: combinedLen };
+    }
+
+    return { ix, iy, len: keyLen };
+  }
 
   private onKeyDown = (e: KeyboardEvent): void => {
     if (e.repeat) return;
@@ -552,24 +699,35 @@ export class SolarWingEngine {
     const target = e.target;
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) return;
     const code = e.code;
+    const isCustomBound = isBoundControlCode(this.keybindings, code);
 
-    if (code === 'Space' || code === 'ArrowUp' || code === 'ArrowDown' || code === 'ArrowLeft' || code === 'ArrowRight') {
+    if (
+      code === 'Space' ||
+      code === 'ArrowUp' ||
+      code === 'ArrowDown' ||
+      code === 'ArrowLeft' ||
+      code === 'ArrowRight' ||
+      (this.phase === 'playing' && isCustomBound)
+    ) {
       if (this.phase === 'playing' || this.phase === 'title') {
         e.preventDefault();
       }
     }
 
-    if (code === 'KeyM') {
+    if (code === 'KeyM' && !(this.phase === 'playing' && isCustomBound)) {
       this.toggleMute();
       return;
     }
 
-    if (code === 'KeyF' && this.phase === 'playing') {
+    if (code === 'KeyF' && this.phase === 'playing' && !isCustomBound) {
       this.toggleAutoFire();
       return;
     }
 
-    if (code === 'KeyT' && (this.phase === 'title' || this.phase === 'playing' || this.phase === 'paused')) {
+    if (
+      code === 'KeyT' &&
+      (this.phase === 'title' || (this.phase === 'playing' && !isCustomBound) || this.phase === 'paused')
+    ) {
       this.callbacks.onToggleAchievements?.();
       return;
     }
@@ -582,20 +740,22 @@ export class SolarWingEngine {
     }
 
     if (this.phase === 'playing') {
-      if (code === 'Escape' || code === 'KeyP') {
+      if (code === 'Escape' || (code === 'KeyP' && !isCustomBound)) {
         this.pauseGame();
         return;
       }
-      if (code === 'KeyR') {
-        this.startNewRun(this.difficulty, this.selectedLevelId);
+      if (code === 'KeyR' && this.mode === 'solo' && !isCustomBound) {
+        this.startNewRun(this.difficulty, this.selectedLevelId, { challenge: this.challengeActive });
         return;
       }
       this.keysHeld.add(code);
-      if (code === 'Space' || code === 'ShiftLeft' || code === 'ShiftRight') {
+      if (this.isDashTriggerCode(code)) {
         this.dashBuffer = 0.13;
+        if (this.mode === 'coop') this.pendingNetDash = true;
       }
-      if (code === 'KeyQ' || code === 'KeyE') {
+      if (this.isNovaTriggerCode(code)) {
         this.novaBuffer = 0.13;
+        if (this.mode === 'coop') this.pendingNetNova = true;
       }
       return;
     }
@@ -603,8 +763,8 @@ export class SolarWingEngine {
     if (this.phase === 'paused') {
       if (code === 'Escape' || code === 'KeyP') {
         this.resumeGame();
-      } else if (code === 'KeyR') {
-        this.startNewRun(this.difficulty, this.selectedLevelId);
+      } else if (code === 'KeyR' && this.mode === 'solo') {
+        this.startNewRun(this.difficulty, this.selectedLevelId, { challenge: this.challengeActive });
       }
       return;
     }
@@ -621,8 +781,8 @@ export class SolarWingEngine {
     }
 
     if (this.phase === 'gameover') {
-      if (code === 'Enter' || code === 'KeyR') {
-        this.startNewRun(this.difficulty, this.selectedLevelId);
+      if ((code === 'Enter' || code === 'KeyR') && this.mode === 'solo') {
+        this.startNewRun(this.difficulty, this.selectedLevelId, { challenge: this.challengeActive });
       }
     }
   };
@@ -632,8 +792,60 @@ export class SolarWingEngine {
   };
 
   // Public Controls
+  setKeybindings(bindings: KeyBindings): void {
+    this.keybindings = sanitizeKeybindings(bindings);
+    this.clearInputs();
+  }
+
+  getKeybindings(): KeyBindings {
+    return { ...this.keybindings };
+  }
+
+  setTouchMovement(ix: number, iy: number): void {
+    const len = Math.hypot(ix, iy);
+    if (len > 1) {
+      this.touchMoveX = ix / len;
+      this.touchMoveY = iy / len;
+    } else {
+      this.touchMoveX = Number.isFinite(ix) ? ix : 0;
+      this.touchMoveY = Number.isFinite(iy) ? iy : 0;
+    }
+    if (len > 0.05 && this.canvasAimTouchId === null) {
+      this.lastAimMode = 'joystick';
+    }
+  }
+
+  setTouchFiring(firing: boolean): void {
+    this.sound.unlock();
+    this.touchFiring = firing;
+    if (firing && this.canvasAimTouchId === null) {
+      this.lastAimMode = 'joystick';
+    }
+  }
+
+  triggerTouchDash(): void {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    this.dashBuffer = 0.13;
+    if (this.mode === 'coop') {
+      this.pendingNetDash = true;
+    }
+  }
+
+  triggerTouchNova(): void {
+    this.sound.unlock();
+    if (this.phase !== 'playing') return;
+    this.novaBuffer = 0.13;
+    if (this.mode === 'coop') {
+      this.pendingNetNova = true;
+    }
+  }
+
   setDifficulty(diff: Difficulty): void {
-    this.difficulty = diff;
+    this.normalDifficulty = diff;
+    if (!this.challengeActive) {
+      this.difficulty = diff;
+    }
     this.emitHud(true);
   }
 
@@ -641,13 +853,81 @@ export class SolarWingEngine {
     return this.difficulty;
   }
 
+  private getActiveSkinId(): SkinId {
+    return this.challengeActive && this.phase !== 'title' ? 'solar_default' : this.equippedSkin;
+  }
+
+  private getActiveChallengeId(): ChallengeId | null {
+    return this.challengeActive && this.mode === 'solo' && this.phase !== 'title'
+      ? DEFAULT_SKIN_CHALLENGE_ID
+      : null;
+  }
+
   setLevel(levelId: LevelId): void {
     this.selectedLevelId = levelId;
     if (this.phase === 'title') {
       this.activeLevelId = levelId;
-      this.rebuildHorizonGrad();
+      this.applyBackdrop(levelId, false);
       this.setupArenaNodes(levelId);
       this.emitHud(true);
+    }
+  }
+
+  private applyBackdrop(levelId: number, instant = false): void {
+    if (this.preferredBackdrop === 'auto') {
+      this.cosmicEnv.setLevel(levelId, instant);
+    } else {
+      this.cosmicEnv.setEnvironment(this.preferredBackdrop, instant);
+    }
+  }
+
+  setBackdropPreference(pref: BackdropPreference, instant = false): CosmicEnvironmentDef {
+    this.preferredBackdrop = pref;
+    const active =
+      pref === 'auto'
+        ? this.endlessMode && this.wave > 9
+          ? this.cosmicEnv.setWave(this.wave, instant)
+          : this.cosmicEnv.setLevel(this.activeLevelId, instant)
+        : this.cosmicEnv.setEnvironment(pref, instant);
+    this.needsFrozenRender = true;
+    this.ensureLoopRunning();
+    return active;
+  }
+
+  getActiveCosmicEnvironment(): CosmicEnvironmentDef {
+    return this.cosmicEnv.getActiveEnvironment();
+  }
+
+  cycleCosmicEnvironment(): CosmicEnvironmentDef {
+    const next = this.cosmicEnv.cycleNext(false);
+    this.preferredBackdrop = next.id;
+    this.needsFrozenRender = true;
+    this.ensureLoopRunning();
+    return next;
+  }
+
+  setEquippedSkin(skinId: SkinId): void {
+    this.equippedSkin = skinId;
+    if (this.phase === 'title') {
+      this.stats = computePlayerStats(this.upgrades, this.difficulty, this.equippedSkin);
+    }
+    this.needsFrozenRender = true;
+    this.emitHud(true);
+  }
+
+  private getEffectiveScoreMultiplier(): number {
+    if (this.difficulty === 'dynamic') {
+      return getDynamicDifficultyMultipliers(this.dynamicState.tier).scoreMultiplier;
+    }
+    return getDifficultyDef(this.difficulty).scoreMultiplier;
+  }
+
+  private syncRunPoints(syncNow = false): void {
+    const floored = Math.max(0, Math.floor(this.score));
+    const delta = floored - this.creditedRunScore;
+    if (delta > 0) {
+      this.creditedRunScore = floored;
+      this.callbacks.onPointsEarned?.(delta, syncNow);
     }
   }
 
@@ -657,16 +937,86 @@ export class SolarWingEngine {
     return muted;
   }
 
+  setAudioPrefs(prefs: AudioPrefs): void {
+    this.sound.unlock();
+    this.sound.setAudioPrefs(prefs);
+  }
+
+  setExternalMusicPlaying(playing: boolean): void {
+    this.sound.setExternalMusicPlaying(playing);
+  }
+
+  previewSfx(kind: 'shot' | 'dash' | 'reflect' | 'nova' | 'boss' | 'upgrade'): void {
+    this.sound.unlock();
+    this.sound.resume();
+    switch (kind) {
+      case 'shot':
+        this.sound.playShot();
+        break;
+      case 'dash':
+        this.sound.playDash();
+        break;
+      case 'reflect':
+        this.sound.playReflect();
+        break;
+      case 'nova':
+        this.sound.playNova();
+        break;
+      case 'boss':
+        this.sound.playBossSpawn();
+        break;
+      case 'upgrade':
+        this.sound.playUpgradeSelect();
+        break;
+    }
+  }
+
   toggleAutoFire(): boolean {
     this.autoFire = !this.autoFire;
     this.emitHud(true);
     return this.autoFire;
   }
 
-  startNewRun(difficulty: Difficulty = this.difficulty, levelId: LevelId = this.selectedLevelId): void {
+  startNewRun(
+    difficulty: Difficulty = this.normalDifficulty,
+    levelId: LevelId = this.selectedLevelId,
+    options?: { challenge?: boolean }
+  ): void {
     this.sound.unlock();
     this.sound.resume();
-    this.difficulty = difficulty;
+    this.sound.setMusicIntensity('combat', levelId);
+    this.mode = 'solo';
+    this.coopRoomCode = null;
+    this.coopLocalPilotId = null;
+    this.coopPilots.clear();
+    this.coopEnemyTargets.clear();
+    this.coopProjTargets.clear();
+    this.coopPickups = [];
+    this.coopBossName = null;
+    this.coopBossHp = 0;
+    this.coopBossMaxHp = 0;
+    this.coopEnemiesRemaining = 0;
+    this.coopWaitingUpgrade = false;
+    this.coopMenuOpen = false;
+    this.coopLocalAlive = true;
+    this.coopDynamicTier = 0;
+    this.coopDynamicStreakSeconds = 0;
+    this.dynamicState = createDynamicDifficultyState();
+    this.pendingNetDash = false;
+    this.pendingNetNova = false;
+
+    const isChallenge = Boolean(options?.challenge);
+    if (!isChallenge) {
+      this.normalDifficulty = difficulty;
+    }
+    this.challengeActive = isChallenge;
+    const runConfig = resolveFlightRunConfig({
+      challengeActive: isChallenge,
+      difficulty,
+      equippedSkin: this.equippedSkin,
+    });
+
+    this.difficulty = runConfig.difficulty;
     this.selectedLevelId = levelId;
     this.activeLevelId = levelId;
     const levelDef = getLevelById(levelId);
@@ -680,7 +1030,7 @@ export class SolarWingEngine {
     this.speedBoostTimer = 0;
 
     this.upgrades = createInitialUpgrades();
-    this.stats = computePlayerStats(this.upgrades, this.difficulty);
+    this.stats = computePlayerStats(this.upgrades, this.difficulty, runConfig.skinId);
     this.syncWingmenCount();
 
     this.player.x = 0;
@@ -690,14 +1040,14 @@ export class SolarWingEngine {
     this.player.angle = 0;
     this.player.hp = this.stats.maxHp;
     this.player.ghostHp = this.stats.maxHp;
-    this.player.invulnTimer = 1.8;
+    this.player.invulnTimer = 1.8 + this.stats.invulnBonus;
     this.player.hitFlash = 0;
     this.player.fireCooldown = 0;
     this.player.dashCooldownTimer = 0;
     this.player.dashActiveTimer = 0;
     this.player.scaleX = 1;
     this.player.scaleY = 1;
-    this.player.novaCharge = 40;
+    this.player.novaCharge = this.stats.startingNovaCharge;
     this.player.exhaustTimer = 0;
 
     this.camX = 0;
@@ -714,17 +1064,20 @@ export class SolarWingEngine {
     for (const c of this.repairCells) c.active = false;
 
     this.score = 0;
+    this.creditedRunScore = 0;
     this.combo = 1;
     this.comboTimer = 0;
     this.enemiesDefeated = 0;
     this.shotsReflected = 0;
+    this.closeCalls = 0;
+    this.closeCallCooldown = 0;
     this.runElapsed = 0;
     this.damageTaken = 0;
     this.lastDamageSource = getEnemyDisplayName(levelDef.bossKind);
     this.botScore = 150;
     this.upgradeChoices = [];
 
-    this.rebuildHorizonGrad();
+    this.applyBackdrop(levelId, true);
     this.setupArenaNodes(levelId);
     this.startWave(levelDef.startWave);
     this.phase = 'playing';
@@ -734,6 +1087,385 @@ export class SolarWingEngine {
     this.syncBodyDataset();
     this.emitHud(true);
     this.ensureLoopRunning();
+  }
+
+  startMultiplayerMatch(
+    localPilotId: string,
+    roomCode: string,
+    difficulty: Difficulty,
+    levelId: LevelId,
+    snapshot: MultiplayerSnapshot
+  ): void {
+    this.sound.unlock();
+    this.sound.resume();
+    this.sound.setMusicIntensity('combat', levelId);
+    this.mode = 'coop';
+    this.challengeActive = false;
+    this.coopRoomCode = roomCode;
+    this.coopLocalPilotId = localPilotId;
+    this.difficulty = difficulty;
+    this.selectedLevelId = levelId;
+    this.activeLevelId = snapshot.levelId;
+    this.targetVictoryWave = snapshot.targetVictoryWave;
+    this.endlessMode = false;
+    this.outcome = null;
+    this.defeatBeatTimer = 0;
+    this.hitstop = 0;
+    this.timeScale = 1;
+    this.trauma = 0;
+    this.speedBoostTimer = 0;
+    this.upgrades = createInitialUpgrades();
+    this.stats = computePlayerStats(this.upgrades, difficulty, this.equippedSkin);
+    this.wingmen = [];
+    this.enemies = [];
+    this.coopPilots.clear();
+    this.coopEnemyTargets.clear();
+    this.coopProjTargets.clear();
+    this.coopPickups = [];
+    this.particles.clear();
+    this.projectiles.clear();
+    this.orbs.clear();
+    this.afterimages.clear();
+    this.callouts.clear();
+    for (const r of this.novaRings) r.active = false;
+    for (const c of this.repairCells) c.active = false;
+
+    this.coopWaitingUpgrade = false;
+    this.coopMenuOpen = false;
+    this.coopLocalAlive = true;
+    this.coopDynamicTier = 0;
+    this.coopDynamicStreakSeconds = 0;
+    this.dynamicState = createDynamicDifficultyState();
+    this.pendingNetDash = false;
+    this.pendingNetNova = false;
+    this.upgradeChoices = [];
+    this.score = 0;
+    this.creditedRunScore = 0;
+    this.combo = 1;
+    this.enemiesDefeated = 0;
+    this.shotsReflected = 0;
+    this.closeCalls = 0;
+    this.closeCallCooldown = 0;
+    this.runElapsed = 0;
+    this.camX = 0;
+    this.camY = 0;
+
+    this.applyBackdrop(snapshot.levelId, true);
+    this.setupArenaNodes(snapshot.levelId);
+    this.applyMultiplayerSnapshot(snapshot);
+    this.phase = 'playing';
+    this.clearInputs();
+    this.blurFocusedButton();
+    this.canvas.focus({ preventScroll: true });
+    this.syncBodyDataset();
+    this.emitHud(true);
+    this.ensureLoopRunning();
+  }
+
+  showMultiplayerUpgrade(wave: number, choices: UpgradeDef[], upgrades: Record<UpgradeId, number>): void {
+    if (this.mode !== 'coop') return;
+    this.wave = wave;
+    this.upgradeChoices = choices;
+    this.upgrades = { ...upgrades };
+    this.coopWaitingUpgrade = choices.length === 0;
+    this.phase = 'upgrade';
+    this.clearInputs();
+    this.sound.playFanfare();
+    this.syncBodyDataset();
+    this.emitHud(true);
+    this.ensureLoopRunning();
+  }
+
+  resumeMultiplayerMatch(snapshot: MultiplayerSnapshot): void {
+    if (this.mode !== 'coop') return;
+    this.coopWaitingUpgrade = false;
+    this.coopMenuOpen = false;
+    this.upgradeChoices = [];
+    this.phase = 'playing';
+    this.applyMultiplayerSnapshot(snapshot);
+    this.clearInputs();
+    this.blurFocusedButton();
+    this.canvas.focus({ preventScroll: true });
+    this.syncBodyDataset();
+    this.emitHud(true);
+    this.ensureLoopRunning();
+  }
+
+  applyMultiplayerSnapshot(snapshot: MultiplayerSnapshot): void {
+    if (this.mode !== 'coop') return;
+
+    this.wave = snapshot.wave;
+    if (snapshot.levelId !== this.activeLevelId) {
+      this.activeLevelId = snapshot.levelId;
+      this.applyBackdrop(snapshot.levelId, false);
+      this.setupArenaNodes(snapshot.levelId);
+    }
+    this.targetVictoryWave = snapshot.targetVictoryWave;
+    this.coopEnemiesRemaining = snapshot.enemiesRemaining;
+    this.coopBossName = snapshot.bossName;
+    this.coopBossHp = snapshot.bossHp;
+    this.coopBossMaxHp = snapshot.bossMaxHp;
+    this.coopDynamicTier = snapshot.dynamicTier ?? 0;
+    this.coopDynamicStreakSeconds = snapshot.dynamicStreakSeconds ?? 0;
+
+    for (let i = 0; i < snapshot.nodes.length && i < this.arenaNodes.length; i++) {
+      this.arenaNodes[i].cooldown = snapshot.nodes[i].cooldown;
+    }
+
+    const seenPilots = new Set<string>();
+    for (const np of snapshot.players) {
+      seenPilots.add(np.id);
+      const prev = this.coopPilots.get(np.id);
+      if (prev) {
+        const hitFlash = np.hp < prev.hp ? 0.18 : prev.hitFlash;
+        this.coopPilots.set(np.id, {
+          ...np,
+          x: prev.x,
+          y: prev.y,
+          angle: prev.angle,
+          targetX: np.x,
+          targetY: np.y,
+          targetAngle: np.angle,
+          prevDash: prev.dash,
+          hitFlash,
+        });
+      } else {
+        this.coopPilots.set(np.id, {
+          ...np,
+          targetX: np.x,
+          targetY: np.y,
+          targetAngle: np.angle,
+          prevDash: np.dash,
+          hitFlash: 0,
+        });
+      }
+
+      if (np.id === this.coopLocalPilotId) {
+        this.player.hp = np.hp;
+        this.stats.maxHp = np.maxHp;
+        this.player.invulnTimer = np.invuln;
+        this.player.dashActiveTimer = np.dash;
+        this.player.novaCharge = np.nova;
+        this.score = np.score;
+        this.combo = np.combo;
+        this.enemiesDefeated = np.kills;
+        this.shotsReflected = np.reflected;
+        this.closeCalls = np.closeCalls;
+        this.coopLocalAlive = np.alive;
+        if (this.score > this.bestScore) {
+          this.bestScore = this.score;
+          this.saveBestScore(this.bestScore);
+        }
+        this.syncRunPoints(false);
+      }
+    }
+    for (const pid of this.coopPilots.keys()) {
+      if (!seenPilots.has(pid)) {
+        this.coopPilots.delete(pid);
+      }
+    }
+
+    const existingEnemies = new Map<number, Enemy>();
+    for (const e of this.enemies) existingEnemies.set(e.id, e);
+    const nextEnemies: Enemy[] = [];
+    this.coopEnemyTargets.clear();
+    for (const ne of snapshot.enemies) {
+      const prev = existingEnemies.get(ne.id);
+      this.coopEnemyTargets.set(ne.id, { tx: ne.x, ty: ne.y, tangle: ne.angle });
+      if (prev) {
+        prev.kind = ne.kind;
+        prev.vx = ne.vx;
+        prev.vy = ne.vy;
+        prev.radius = ne.radius;
+        prev.hp = ne.hp;
+        prev.maxHp = ne.maxHp;
+        prev.state = ne.state;
+        prev.stateTimer = ne.stateTimer;
+        prev.shieldAngle = ne.shieldAngle;
+        prev.healTargetId = ne.healTargetId;
+        prev.hitFlash = ne.hitFlash;
+        nextEnemies.push(prev);
+      } else {
+        nextEnemies.push({
+          id: ne.id,
+          kind: ne.kind,
+          x: ne.x,
+          y: ne.y,
+          vx: ne.vx,
+          vy: ne.vy,
+          angle: ne.angle,
+          radius: ne.radius,
+          hp: ne.hp,
+          maxHp: ne.maxHp,
+          speed: 0,
+          scoreValue: 0,
+          hitFlash: ne.hitFlash,
+          state: ne.state,
+          stateTimer: ne.stateTimer,
+          cooldown: 0,
+          hasToken: false,
+          aimX: ne.x,
+          aimY: ne.y,
+          koDuration: isBossKind(ne.kind) ? 0.65 : 0.28,
+          phaseOffset: 0,
+          shieldAngle: ne.shieldAngle,
+          healTargetId: ne.healTargetId,
+        });
+      }
+    }
+    this.enemies = nextEnemies;
+
+    const seenProj = new Set<number>();
+    for (const pr of snapshot.projectiles) {
+      seenProj.add(pr.id);
+      const existing = this.coopProjTargets.get(pr.id);
+      if (existing) {
+        existing.tx = pr.x;
+        existing.ty = pr.y;
+        existing.vx = pr.vx;
+        existing.vy = pr.vy;
+        existing.fromPlayer = pr.fromPlayer;
+        existing.radius = pr.radius;
+        existing.color = pr.color;
+        existing.reflected = pr.reflected;
+      } else {
+        this.coopProjTargets.set(pr.id, {
+          ...pr,
+          tx: pr.x,
+          ty: pr.y,
+        });
+      }
+    }
+    for (const id of this.coopProjTargets.keys()) {
+      if (!seenProj.has(id)) {
+        this.coopProjTargets.delete(id);
+      }
+    }
+
+    const oldPickupMap = new Map(this.coopPickups.map((p) => [p.id, p]));
+    this.coopPickups = snapshot.pickups.map((pk) => {
+      const old = oldPickupMap.get(pk.id);
+      return {
+        id: pk.id,
+        kind: pk.kind,
+        x: old ? old.x : pk.x,
+        y: old ? old.y : pk.y,
+        tx: pk.x,
+        ty: pk.y,
+      };
+    });
+
+    for (const ev of snapshot.events) {
+      if (ev.type === 'shot') {
+        if (ev.playerId === this.coopLocalPilotId) this.sound.playShot();
+      } else if (ev.type === 'hit') {
+        this.sound.playHit(Boolean(ev.heavy));
+        for (let i = 0; i < (ev.heavy ? 6 : 3); i++) {
+          const a = Math.random() * Math.PI * 2;
+          const spd = 90 + Math.random() * 140;
+          this.particles.spawn(ev.x, ev.y, Math.cos(a) * spd, Math.sin(a) * spd, 0.2, 3.2, 0, '#fbbf24', 0.9, 1, a);
+        }
+      } else if (ev.type === 'kill') {
+        const isBoss = Boolean(ev.boss);
+        this.sound.playKill(isBoss);
+        this.trauma = Math.min(1, this.trauma + (isBoss ? 0.65 : ev.heavy ? 0.28 : 0.14));
+        const burstCount = isBoss ? 32 : 14;
+        for (let i = 0; i < burstCount; i++) {
+          const a = Math.random() * Math.PI * 2;
+          const spd = 110 + Math.random() * (isBoss ? 340 : 210);
+          this.particles.spawn(ev.x, ev.y, Math.cos(a) * spd, Math.sin(a) * spd, 0.36, isBoss ? 6.5 : 4.2, 0.2, i % 3 === 0 ? '#fbbf24' : '#f43f5e', 0.91, 1, a);
+        }
+        if (ev.text) {
+          this.callouts.spawn(ev.x, ev.y - 16, ev.text, ev.color || '#fbbf24', isBoss ? 1.25 : 1);
+        }
+        if (ev.playerId === this.coopLocalPilotId) {
+          this.callbacks.onEnemyDefeated?.(isBoss, this.combo, this.score);
+        }
+      } else if (ev.type === 'hurt') {
+        if (ev.playerId === this.coopLocalPilotId) {
+          this.sound.playPlayerHurt();
+          this.trauma = Math.min(1, this.trauma + 0.55);
+        }
+        for (let i = 0; i < 12; i++) {
+          const a = Math.random() * Math.PI * 2;
+          this.particles.spawn(ev.x, ev.y, Math.cos(a) * 180, Math.sin(a) * 180, 0.3, 4.5, 0.2, '#f43f5e', 0.9, 1, a);
+        }
+      } else if (ev.type === 'dash') {
+        if (ev.playerId === this.coopLocalPilotId) this.sound.playDash();
+        for (let i = 0; i < 8; i++) {
+          const a = Math.random() * Math.PI * 2;
+          this.particles.spawn(ev.x, ev.y, Math.cos(a) * 140, Math.sin(a) * 140, 0.24, 3.8, 0.2, ev.color || '#fbbf24', 0.9, 1, a);
+        }
+      } else if (ev.type === 'nova') {
+        this.sound.playNova();
+        this.trauma = Math.min(1, this.trauma + 0.45);
+        this.spawnNovaRing(ev.x, ev.y, 440, ev.color || '#fbbf24');
+      } else if (ev.type === 'reflect') {
+        this.sound.playReflect();
+        if (ev.text) this.callouts.spawn(ev.x, ev.y - 14, ev.text, ev.color || '#fbbf24', 0.95);
+        if (ev.playerId === this.coopLocalPilotId) {
+          this.callbacks.onShotReflected?.(this.score);
+        }
+      } else if (ev.type === 'close_call') {
+        this.sound.playCloseCall();
+        this.callouts.spawn(ev.x, ev.y - 30, ev.text || 'CLOSE CALL', ev.color || '#38bdf8', 1.25);
+        for (let i = 0; i < 10; i++) {
+          const a = (i / 10) * Math.PI * 2;
+          const spd = 110 + Math.random() * 140;
+          this.particles.spawn(
+            ev.x,
+            ev.y,
+            Math.cos(a) * spd,
+            Math.sin(a) * spd,
+            0.32,
+            4.2,
+            0.2,
+            i % 2 === 0 ? '#38bdf8' : '#fbbf24',
+            0.9,
+            2,
+            a
+          );
+        }
+        if (ev.playerId === this.coopLocalPilotId) {
+          this.callbacks.onCloseCall?.(0, this.score);
+          this.syncRunPoints(false);
+        }
+      } else if (ev.type === 'pickup') {
+        if (ev.playerId === this.coopLocalPilotId) this.sound.playPickup();
+        if (ev.text) this.callouts.spawn(ev.x, ev.y - 24, ev.text, ev.color || '#34d399', 1.0);
+      } else if (ev.type === 'revive') {
+        this.sound.playFanfare();
+        this.callouts.spawn(ev.x, ev.y - 28, ev.text || 'REVIVED', '#34d399', 1.15);
+      } else if (ev.type === 'telegraph') {
+        this.sound.playTelegraph();
+        if (ev.text) this.callouts.spawn(ev.x, ev.y - 60, ev.text, ev.color || '#f43f5e', 1.25);
+      } else if (ev.type === 'callout' && ev.text) {
+        this.callouts.spawn(ev.x, ev.y, ev.text, ev.color || '#fbbf24', 1.1);
+      }
+    }
+
+    this.emitHud(false);
+  }
+
+  finishMultiplayerMatch(summary: RunSummary): void {
+    this.phase = 'gameover';
+    this.outcome = summary.outcome;
+    this.coopWaitingUpgrade = false;
+    this.coopMenuOpen = false;
+    this.clearInputs();
+    this.syncRunPoints(true);
+    if (summary.outcome === 'victory') {
+      this.sound.playFanfare();
+    } else {
+      this.sound.playDefeat();
+    }
+    this.syncBodyDataset();
+    this.emitHud(true);
+    this.callbacks.onRunEnd({
+      ...summary,
+      pointsEarned: this.creditedRunScore,
+      closeCalls: this.closeCalls,
+    });
   }
 
   advanceToNextLevel(): void {
@@ -752,7 +1484,7 @@ export class SolarWingEngine {
     this.projectiles.clear();
     this.enemies = [];
     this.phase = 'playing';
-    this.rebuildHorizonGrad();
+    this.applyBackdrop(nextLevelId, false);
     this.setupArenaNodes(nextLevelId);
     this.startWave(nextLevel.startWave);
     this.clearInputs();
@@ -780,8 +1512,14 @@ export class SolarWingEngine {
   pauseGame(): void {
     if (this.phase !== 'playing') return;
     this.phase = 'paused';
-    this.needsFrozenRender = true;
     this.clearInputs();
+    if (this.mode === 'coop') {
+      this.coopMenuOpen = true;
+      this.syncBodyDataset();
+      this.emitHud(true);
+      return;
+    }
+    this.needsFrozenRender = true;
     this.sound.suspend();
     this.syncBodyDataset();
     this.emitHud(true);
@@ -792,6 +1530,7 @@ export class SolarWingEngine {
   resumeGame(): void {
     if (this.phase !== 'paused') return;
     this.phase = 'playing';
+    this.coopMenuOpen = false;
     this.clearInputs();
     this.sound.resume();
     this.blurFocusedButton();
@@ -802,16 +1541,33 @@ export class SolarWingEngine {
   }
 
   returnToTitle(): void {
+    this.mode = 'solo';
+    this.challengeActive = false;
+    this.difficulty = this.normalDifficulty;
+    this.coopRoomCode = null;
+    this.coopLocalPilotId = null;
+    this.coopPilots.clear();
+    this.coopEnemyTargets.clear();
+    this.coopProjTargets.clear();
+    this.coopPickups = [];
+    this.coopBossName = null;
+    this.coopWaitingUpgrade = false;
+    this.coopMenuOpen = false;
+    this.coopLocalAlive = true;
+    this.coopDynamicTier = 0;
+    this.coopDynamicStreakSeconds = 0;
+    this.dynamicState = createDynamicDifficultyState();
+
     this.phase = 'title';
     this.outcome = null;
     this.defeatBeatTimer = 0;
     this.clearInputs();
-    this.sound.suspend();
+    this.sound.setMusicIntensity('title', this.selectedLevelId);
     this.enemies = [];
     this.projectiles.clear();
     this.orbs.clear();
     this.activeLevelId = this.selectedLevelId;
-    this.rebuildHorizonGrad();
+    this.applyBackdrop(this.selectedLevelId, true);
     this.setupArenaNodes(this.selectedLevelId);
     this.syncBodyDataset();
     this.emitHud(true);
@@ -820,9 +1576,18 @@ export class SolarWingEngine {
 
   selectUpgrade(id: UpgradeId): void {
     if (this.phase !== 'upgrade') return;
+    if (this.mode === 'coop') {
+      if (this.coopWaitingUpgrade) return;
+      this.coopWaitingUpgrade = true;
+      this.sound.playPickup();
+      this.callbacks.onSelectCoopUpgrade?.(id);
+      this.emitHud(true);
+      return;
+    }
+
     this.upgrades[id] = (this.upgrades[id] || 0) + 1;
     const prevMaxHp = this.stats.maxHp;
-    this.stats = computePlayerStats(this.upgrades, this.difficulty);
+    this.stats = computePlayerStats(this.upgrades, this.difficulty, this.getActiveSkinId());
     this.syncWingmenCount();
 
     if (id === 'hull_plating') {
@@ -831,7 +1596,7 @@ export class SolarWingEngine {
       this.player.ghostHp = Math.max(this.player.ghostHp, this.player.hp);
     }
 
-    this.sound.playPickup();
+    this.sound.playUpgradeSelect();
     this.upgradeChoices = [];
     this.phase = 'playing';
     this.startWave(this.wave + 1);
@@ -905,9 +1670,16 @@ export class SolarWingEngine {
   private startWave(waveNum: number): void {
     this.wave = waveNum;
     const waveLevel = getLevelForWave(waveNum);
-    if (waveLevel.id !== this.activeLevelId) {
+    if (this.preferredBackdrop === 'auto') {
+      if (this.endlessMode && waveNum > 9) {
+        this.cosmicEnv.setWave(waveNum, false);
+      } else if (waveLevel.id !== this.activeLevelId) {
+        this.activeLevelId = waveLevel.id;
+        this.cosmicEnv.setLevel(waveLevel.id, false);
+        this.setupArenaNodes(waveLevel.id);
+      }
+    } else if (waveLevel.id !== this.activeLevelId) {
       this.activeLevelId = waveLevel.id;
-      this.rebuildHorizonGrad();
       this.setupArenaNodes(waveLevel.id);
     }
     this.waveDamageTaken = 0;
@@ -917,8 +1689,24 @@ export class SolarWingEngine {
     this.bossSpawnedForWave = false;
     this.waveClearDelay = 0;
     this.botScore += 180 * waveNum;
+    this.sound.setMusicIntensity(this.wavePlan.hasBoss ? 'combat' : 'combat', waveLevel.id);
+    this.sound.playWaveStart();
 
     if (waveNum > 1 || this.activeLevelId > 1) {
+      if (waveNum > 1 && this.stats.hullRegenPerWave > 0 && this.player.hp < this.stats.maxHp) {
+        const before = this.player.hp;
+        this.player.hp = Math.min(this.stats.maxHp, this.player.hp + this.stats.hullRegenPerWave);
+        const healed = this.player.hp - before;
+        if (healed > 0) {
+          this.callouts.spawn(
+            this.player.x,
+            this.player.y - 26,
+            `CHASSIS REPAIR +${healed}`,
+            '#34d399',
+            1.15
+          );
+        }
+      }
       this.callouts.spawn(
         this.player.x,
         this.player.y - 44,
@@ -935,7 +1723,12 @@ export class SolarWingEngine {
     this.lastTimestamp = timestamp;
     const dt = Math.min(Math.max(rawDt, 0.0001), 0.05);
 
-    if (this.modalOpen || this.phase === 'paused' || this.phase === 'upgrade' || this.phase === 'gameover') {
+    const freezeLoop =
+      this.mode === 'solo'
+        ? this.modalOpen || this.phase === 'paused' || this.phase === 'upgrade' || this.phase === 'gameover'
+        : this.phase === 'gameover';
+
+    if (freezeLoop) {
       if (this.needsFrozenRender) {
         this.needsFrozenRender = false;
         this.render();
@@ -947,7 +1740,12 @@ export class SolarWingEngine {
     this.update(dt);
     this.render();
 
-    if (!this.modalOpen && (this.phase === 'title' || this.phase === 'playing')) {
+    const keepRunning =
+      this.mode === 'coop'
+        ? this.phase === 'playing' || this.phase === 'paused' || this.phase === 'upgrade'
+        : !this.modalOpen && (this.phase === 'title' || this.phase === 'playing');
+
+    if (keepRunning) {
       this.rafId = requestAnimationFrame(this.loop);
     }
   };
@@ -958,6 +1756,11 @@ export class SolarWingEngine {
 
     if (this.phase === 'title') {
       this.updateTitleScene(dt);
+      return;
+    }
+
+    if (this.mode === 'coop') {
+      this.updateMultiplayer(dt);
       return;
     }
 
@@ -994,6 +1797,7 @@ export class SolarWingEngine {
     this.updateOrbs(simDt);
     this.updateRepairCells(simDt);
     this.updateParticlesAndCosmetics(simDt);
+    this.cosmicEnv.update(simDt);
     this.updateCamera(simDt);
     this.updateDirectBars();
 
@@ -1003,6 +1807,40 @@ export class SolarWingEngine {
       if (this.comboTimer <= 0) {
         this.combo = 1;
         this.comboTimer = 0;
+      }
+    }
+
+    // Dynamic Difficulty scaling on 30s+ high combo streak
+    if (this.difficulty === 'dynamic') {
+      const prevTier = this.dynamicState.tier;
+      const dynRes = updateDynamicDifficulty(this.dynamicState, this.combo, simDt);
+      this.dynamicState = dynRes.state;
+      if (dynRes.escalated) {
+        const prevMult = getDynamicDifficultyMultipliers(prevTier);
+        const nextMult = getDynamicDifficultyMultipliers(this.dynamicState.tier);
+        const ratio = nextMult.hpMultiplier / Math.max(1, prevMult.hpMultiplier);
+        for (let i = 0; i < this.enemies.length; i++) {
+          const en = this.enemies[i];
+          if (en.state === 'ko') continue;
+          en.maxHp *= ratio;
+          en.hp *= ratio;
+        }
+        this.callouts.spawn(
+          this.player.x,
+          this.player.y - 46,
+          `DYNAMIC SURGE · TIER ${this.dynamicState.tier}`,
+          '#10b981',
+          1.28
+        );
+        this.sound.playDynamicEscalate();
+      } else if (dynRes.eased) {
+        this.callouts.spawn(
+          this.player.x,
+          this.player.y - 40,
+          `PRESSURE EASED · TIER ${this.dynamicState.tier}`,
+          '#94a3b8',
+          1.05
+        );
       }
     }
 
@@ -1016,8 +1854,161 @@ export class SolarWingEngine {
     this.emitHud(false);
   }
 
+  private updateMultiplayer(dt: number): void {
+    this.runElapsed += dt;
+
+    // 1. Capture and stream local pilot controls to server (~45Hz or instant on Dash/Nova)
+    const controlsBlocked = this.modalOpen || this.phase !== 'playing' || !this.coopLocalAlive;
+    let ix = 0;
+    let iy = 0;
+    let firing = false;
+
+    if (!controlsBlocked) {
+      const axes = this.getMovementAxes();
+      ix = axes.ix;
+      iy = axes.iy;
+      if (this.lastAimMode === 'joystick') {
+        const nearest = this.findNearestEnemy(this.player.x, this.player.y);
+        if (nearest && Math.hypot(nearest.x - this.player.x, nearest.y - this.player.y) <= 760) {
+          this.player.angle = Math.atan2(nearest.y - this.player.y, nearest.x - this.player.x);
+        } else if (axes.len > 0.08) {
+          this.player.angle = Math.atan2(iy, ix);
+        }
+      } else {
+        const worldAim = this.screenToWorld(
+          this.mouseScreenX + this.canvas.getBoundingClientRect().left,
+          this.mouseScreenY + this.canvas.getBoundingClientRect().top
+        );
+        const aimDx = worldAim.x - this.player.x;
+        const aimDy = worldAim.y - this.player.y;
+        if (Math.hypot(aimDx, aimDy) > 4) {
+          this.player.angle = Math.atan2(aimDy, aimDx);
+        }
+      }
+      firing = this.autoFire || this.mouseDown || this.touchFiring || this.keysHeld.has('KeyJ');
+    }
+
+    const nowMs = performance.now();
+    if (this.pendingNetDash || this.pendingNetNova || nowMs - this.lastInputSendTime >= 22) {
+      this.lastInputSendTime = nowMs;
+      this.callbacks.onSendInput?.({
+        ix,
+        iy,
+        angle: this.player.angle,
+        fire: firing,
+        dash: this.pendingNetDash,
+        nova: this.pendingNetNova,
+      });
+      this.pendingNetDash = false;
+      this.pendingNetNova = false;
+    }
+
+    // 2. Smooth 60-120fps interpolation of pilots, enemies, projectiles, and pickups
+    const pilotAlpha = 1 - Math.exp(-22 * dt);
+    let spectateTarget: { x: number; y: number } | null = null;
+    for (const p of this.coopPilots.values()) {
+      p.hitFlash = Math.max(0, p.hitFlash - dt);
+      p.x += (p.targetX - p.x) * pilotAlpha;
+      p.y += (p.targetY - p.y) * pilotAlpha;
+      let da = p.targetAngle - p.angle;
+      while (da > Math.PI) da -= Math.PI * 2;
+      while (da < -Math.PI) da += Math.PI * 2;
+      p.angle += da * pilotAlpha;
+
+      if (p.alive && p.dash > 0 && Math.random() < 0.75) {
+        this.afterimages.spawn(p.x, p.y, p.angle, 0.2, p.color);
+      }
+      if (p.alive && Math.hypot(p.vx, p.vy) > 55 && Math.random() < 0.4) {
+        this.particles.spawn(
+          p.x - Math.cos(p.angle) * 14,
+          p.y - Math.sin(p.angle) * 14,
+          -p.vx * 0.2 + (Math.random() - 0.5) * 24,
+          -p.vy * 0.2 + (Math.random() - 0.5) * 24,
+          0.22,
+          3.2,
+          0.2,
+          p.boost > 0 ? '#f97316' : p.color,
+          0.9,
+          0
+        );
+      }
+
+      if (p.id === this.coopLocalPilotId) {
+        this.player.x = p.x;
+        this.player.y = p.y;
+        if (!p.alive && !spectateTarget) {
+          // Wait for alive teammate below
+        }
+      } else if (p.alive && !spectateTarget) {
+        spectateTarget = { x: p.x, y: p.y };
+      }
+    }
+
+    const enemyAlpha = 1 - Math.exp(-20 * dt);
+    for (const e of this.enemies) {
+      const t = this.coopEnemyTargets.get(e.id);
+      if (t) {
+        e.x += (t.tx - e.x) * enemyAlpha;
+        e.y += (t.ty - e.y) * enemyAlpha;
+        let da = t.tangle - e.angle;
+        while (da > Math.PI) da -= Math.PI * 2;
+        while (da < -Math.PI) da += Math.PI * 2;
+        e.angle += da * enemyAlpha;
+      }
+    }
+
+    const projAlpha = 1 - Math.exp(-24 * dt);
+    for (const pr of this.coopProjTargets.values()) {
+      pr.x += pr.vx * dt;
+      pr.y += pr.vy * dt;
+      pr.tx += pr.vx * dt;
+      pr.ty += pr.vy * dt;
+      pr.x += (pr.tx - pr.x) * projAlpha;
+      pr.y += (pr.ty - pr.y) * projAlpha;
+    }
+
+    const pickupAlpha = 1 - Math.exp(-16 * dt);
+    for (const pk of this.coopPickups) {
+      pk.x += (pk.tx - pk.x) * pickupAlpha;
+      pk.y += (pk.ty - pk.y) * pickupAlpha;
+    }
+
+    for (const node of this.arenaNodes) {
+      node.pulse += dt * 2.5;
+    }
+
+    this.updateParticlesAndCosmetics(dt);
+    this.cosmicEnv.update(dt);
+
+    // Camera follows local pilot or live teammate if downed
+    const focus = this.coopLocalAlive || !spectateTarget ? this.player : spectateTarget;
+    const lookX = !controlsBlocked ? (this.mouseScreenX - this.width * 0.5) * 0.14 : 0;
+    const lookY = !controlsBlocked ? (this.mouseScreenY - this.height * 0.5) * 0.14 : 0;
+    const camAlpha = 1 - Math.exp(-8 * dt);
+    this.camX += (focus.x + lookX - this.camX) * camAlpha;
+    this.camY += (focus.y + lookY - this.camY) * camAlpha;
+
+    // Direct 60Hz Dash & Nova bars for local pilot
+    const localNet = this.coopLocalPilotId ? this.coopPilots.get(this.coopLocalPilotId) : undefined;
+    if (this.dashBarEl && localNet) {
+      this.dashBarEl.style.transform = `scaleX(${localNet.dashReady.toFixed(3)})`;
+    }
+    if (this.novaBarEl && localNet) {
+      this.novaBarEl.style.transform = `scaleX(${Math.min(1, localNet.nova / 100).toFixed(3)})`;
+    }
+
+    if (this.player.ghostHp > this.player.hp) {
+      this.player.ghostHp = Math.max(this.player.hp, this.player.ghostHp - dt * 1.8);
+    } else {
+      this.player.ghostHp = this.player.hp;
+    }
+
+    this.emitHud(false);
+  }
+
   private updateTitleScene(dt: number): void {
     this.titleTime += dt;
+    this.cosmicEnv.update(dt);
     this.camX = Math.sin(this.titleTime * 0.18) * 340;
     this.camY = Math.cos(this.titleTime * 0.13) * 190;
 
@@ -1062,6 +2053,7 @@ export class SolarWingEngine {
     p.hitFlash = Math.max(0, p.hitFlash - dt);
     p.fireCooldown = Math.max(0, p.fireCooldown - dt);
     p.dashCooldownTimer = Math.max(0, p.dashCooldownTimer - dt);
+    this.closeCallCooldown = Math.max(0, this.closeCallCooldown - dt);
     this.dashBuffer = Math.max(0, this.dashBuffer - dt);
     this.novaBuffer = Math.max(0, this.novaBuffer - dt);
 
@@ -1071,37 +2063,38 @@ export class SolarWingEngine {
     p.scaleY += (1 - p.scaleY) * squashAlpha;
 
     // Directional input
-    let ix = 0;
-    let iy = 0;
-    if (this.keysHeld.has('KeyW') || this.keysHeld.has('ArrowUp')) iy -= 1;
-    if (this.keysHeld.has('KeyS') || this.keysHeld.has('ArrowDown')) iy += 1;
-    if (this.keysHeld.has('KeyA') || this.keysHeld.has('ArrowLeft')) ix -= 1;
-    if (this.keysHeld.has('KeyD') || this.keysHeld.has('ArrowRight')) ix += 1;
+    const { ix, iy, len } = this.getMovementAxes();
 
-    const len = Math.hypot(ix, iy);
-    if (len > 0) {
-      ix /= len;
-      iy /= len;
+    // Aim vector toward cursor in world space or smart target when using touch joystick
+    if (this.lastAimMode === 'joystick') {
+      const nearest = this.findNearestEnemy(p.x, p.y);
+      if (nearest && Math.hypot(nearest.x - p.x, nearest.y - p.y) <= 760) {
+        p.angle = Math.atan2(nearest.y - p.y, nearest.x - p.x);
+      } else if (len > 0.08) {
+        p.angle = Math.atan2(iy, ix);
+      }
+    } else {
+      const worldAim = this.screenToWorld(
+        this.mouseScreenX + this.canvas.getBoundingClientRect().left,
+        this.mouseScreenY + this.canvas.getBoundingClientRect().top
+      );
+      const aimDx = worldAim.x - p.x;
+      const aimDy = worldAim.y - p.y;
+      const aimDist = Math.hypot(aimDx, aimDy);
+      if (aimDist > 4) {
+        p.angle = Math.atan2(aimDy, aimDx);
+      }
     }
 
-    // Aim vector toward cursor in world space
-    const worldAim = this.screenToWorld(
-      this.mouseScreenX + this.canvas.getBoundingClientRect().left,
-      this.mouseScreenY + this.canvas.getBoundingClientRect().top
-    );
-    const aimDx = worldAim.x - p.x;
-    const aimDy = worldAim.y - p.y;
-    const aimDist = Math.hypot(aimDx, aimDy);
-    if (aimDist > 4) {
-      p.angle = Math.atan2(aimDy, aimDx);
-    }
+    const activeSkinId = this.getActiveSkinId();
+    const skinDef = getSkinById(activeSkinId);
 
     // Dash Execution (buffered)
     if (this.dashBuffer > 0 && p.dashCooldownTimer <= 0 && p.dashActiveTimer <= 0) {
       this.dashBuffer = 0;
       p.dashActiveTimer = 0.21;
       p.dashCooldownTimer = this.stats.dashCooldown;
-      p.invulnTimer = Math.max(p.invulnTimer, 0.28);
+      p.invulnTimer = Math.max(p.invulnTimer, 0.28 + this.stats.invulnBonus * 0.5);
 
       if (len > 0) {
         p.dashDirX = ix;
@@ -1116,6 +2109,11 @@ export class SolarWingEngine {
       this.trauma = Math.min(1, this.trauma + 0.22);
       this.sound.playDash();
 
+      // Check Harsh Surroundings Escape on clutch dash
+      if (this.closeCallCooldown <= 0 && this.countImmediateThreats(p.x, p.y) >= 3) {
+        this.triggerCloseCall(p.x, p.y);
+      }
+
       for (let i = 0; i < 10; i++) {
         const spread = (Math.random() - 0.5) * 1.1;
         const backAngle = Math.atan2(-p.dashDirY, -p.dashDirX) + spread;
@@ -1128,7 +2126,7 @@ export class SolarWingEngine {
           0.32,
           4.5,
           0.2,
-          '#fbbf24',
+          skinDef.accentColor,
           0.9,
           1,
           backAngle
@@ -1154,7 +2152,8 @@ export class SolarWingEngine {
       p.y += p.vy * dt;
 
       if (Math.random() < 0.85) {
-        this.afterimages.spawn(p.x, p.y, Math.atan2(p.dashDirY, p.dashDirX), 0.22, '#f59e0b');
+        const afterColor = activeSkinId === 'celestial_sovereign' ? '#fef08a' : skinDef.accentColor;
+        this.afterimages.spawn(p.x, p.y, Math.atan2(p.dashDirY, p.dashDirX), 0.22, afterColor);
       }
 
       this.processDashCollisions(prevX, prevY, p.x, p.y);
@@ -1177,17 +2176,23 @@ export class SolarWingEngine {
         p.exhaustTimer = 0.028;
         const backX = p.x - Math.cos(p.angle) * 14;
         const backY = p.y - Math.sin(p.angle) * 14;
+        const exhaustColor =
+          this.speedBoostTimer > 0
+            ? '#f97316'
+            : activeSkinId === 'celestial_sovereign' && Math.random() < 0.4
+              ? '#38bdf8'
+              : skinDef.trailColor;
         this.particles.spawn(
           backX,
           backY,
           -p.vx * 0.22 + (Math.random() - 0.5) * 30,
           -p.vy * 0.22 + (Math.random() - 0.5) * 30,
           0.26,
-          3.4,
+          activeSkinId === 'celestial_sovereign' ? 4.0 : 3.4,
           0.2,
-          this.speedBoostTimer > 0 ? '#f97316' : '#38bdf8',
+          exhaustColor,
           0.92,
-          0
+          activeSkinId === 'celestial_sovereign' ? 2 : 0
         );
       }
     }
@@ -1196,8 +2201,8 @@ export class SolarWingEngine {
     p.x = clamped.x;
     p.y = clamped.y;
 
-    // Primary Fire (Mouse Hold, J key, or Auto-Fire toggle)
-    const firing = this.autoFire || this.mouseDown || this.keysHeld.has('KeyJ');
+    // Primary Fire (Mouse Hold, Touch Shoot, J key, or Auto-Fire toggle)
+    const firing = this.autoFire || this.mouseDown || this.touchFiring || this.keysHeld.has('KeyJ');
     if (firing && p.fireCooldown <= 0 && p.dashActiveTimer <= 0) {
       p.fireCooldown = 1 / this.stats.fireRate;
       this.firePlayerCannon();
@@ -1210,6 +2215,7 @@ export class SolarWingEngine {
     const spreadStep = 0.095;
     const baseAngle = p.angle;
     const muzzleDist = 20;
+    const skinDef = getSkinById(this.getActiveSkinId());
 
     p.scaleX = 0.91;
     p.scaleY = 1.09;
@@ -1230,9 +2236,10 @@ export class SolarWingEngine {
         5.5,
         this.stats.projectileDamage,
         1.15,
-        '#f8fafc',
-        0,
-        false
+        skinDef.boltColor,
+        this.stats.boltPierce,
+        false,
+        this.stats.homingStrength
       );
     }
 
@@ -1242,17 +2249,18 @@ export class SolarWingEngine {
     for (let i = 0; i < 3; i++) {
       const a = baseAngle + (Math.random() - 0.5) * 0.6;
       const spd = 140 + Math.random() * 140;
-      this.particles.spawn(mx, my, Math.cos(a) * spd, Math.sin(a) * spd, 0.14, 3, 0, '#fbbf24', 0.88, 1, a);
+      this.particles.spawn(mx, my, Math.cos(a) * spd, Math.sin(a) * spd, 0.14, 3, 0, skinDef.accentColor, 0.88, 1, a);
     }
   }
 
   private processDashCollisions(x1: number, y1: number, x2: number, y2: number): void {
-    // 1. Reflect nearby enemy projectiles along dash sweep
+    // 1. Reflect nearby enemy projectiles along dash sweep (widened by skin reflectSweepBonus)
     const items = this.projectiles.items;
+    const reflectRadius = 36 + this.stats.reflectSweepBonus;
     for (let i = 0; i < items.length; i++) {
       const pr = items[i];
       if (!pr.active || pr.fromPlayer) continue;
-      if (segmentCircleIntersect(x1, y1, x2, y2, pr.x, pr.y, pr.radius + 36)) {
+      if (segmentCircleIntersect(x1, y1, x2, y2, pr.x, pr.y, pr.radius + reflectRadius)) {
         pr.fromPlayer = true;
         pr.reflected = true;
         pr.color = '#fbbf24';
@@ -1510,8 +2518,10 @@ export class SolarWingEngine {
       this.spawnEnemy(this.wavePlan.bossKind);
     }
 
+    const dynMult = this.difficulty === 'dynamic' ? getDynamicDifficultyMultipliers(this.dynamicState.tier) : null;
+
     if (this.waveSpawnRemaining > 0 && aliveCount < this.wavePlan.maxConcurrent) {
-      this.waveSpawnTimer -= dt;
+      this.waveSpawnTimer -= dt * (dynMult ? dynMult.aggressionMultiplier : 1);
       if (this.waveSpawnTimer <= 0) {
         this.waveSpawnTimer = this.wavePlan.spawnInterval;
         const kind = pickEnemyArchetype(this.wavePlan);
@@ -1525,6 +2535,14 @@ export class SolarWingEngine {
       this.waveClearDelay += dt;
       if (this.waveClearDelay >= 0.75) {
         this.waveClearDelay = 0;
+        const diffMult = this.getEffectiveScoreMultiplier();
+        const waveBonus = Math.round((250 + this.wave * 120) * diffMult);
+        this.score += waveBonus;
+        if (this.score > this.bestScore) {
+          this.bestScore = this.score;
+          this.saveBestScore(this.bestScore);
+        }
+        this.syncRunPoints(true);
         this.callbacks.onWaveCleared?.(this.wave, this.waveDamageTaken === 0, this.score);
         if (!this.endlessMode && this.wave >= this.targetVictoryWave) {
           this.finalizeRun('victory');
@@ -1561,9 +2579,15 @@ export class SolarWingEngine {
     }
     const clamped = clampToArena(rawX, rawY, 60);
 
-    const sMult = this.wavePlan.speedMultiplier;
+    const dynMult = this.difficulty === 'dynamic' ? getDynamicDifficultyMultipliers(this.dynamicState.tier) : null;
+    const aggSpeedBoost = dynMult ? 1 + (dynMult.aggressionMultiplier - 1) * 0.55 : 1;
+    const sMult = this.wavePlan.speedMultiplier * aggSpeedBoost;
     const diff = getDifficultyDef(this.difficulty);
-    const hpMult = (1 + (this.wave - 1) * 0.13) * (this.difficulty === 'overdrive' ? 1.18 : this.difficulty === 'cadet' ? 0.85 : 1.0);
+    const dynHpScale = dynMult ? dynMult.hpMultiplier : 1;
+    const hpMult =
+      (1 + (this.wave - 1) * 0.13) *
+      (this.difficulty === 'overdrive' ? 1.18 : this.difficulty === 'cadet' ? 0.85 : 1.0) *
+      dynHpScale;
 
     let radius = 16;
     let hp = 32 * hpMult;
@@ -1602,25 +2626,28 @@ export class SolarWingEngine {
       scoreValue = 230;
     } else if (kind === 'titan') {
       radius = 48;
-      hp = (440 + this.wave * 95) * diff.spawnMultiplier;
+      hp = (440 + this.wave * 95) * diff.spawnMultiplier * dynHpScale;
       speed = 92 * sMult;
       scoreValue = 1500;
       this.callouts.spawn(clamped.x, clamped.y - 60, 'SOLAR TITAN', '#f43f5e', 1.35);
-      this.sound.playTelegraph();
+      this.sound.setMusicIntensity('boss', this.activeLevelId);
+      this.sound.playBossSpawn();
     } else if (kind === 'empress') {
       radius = 46;
-      hp = (520 + this.wave * 95) * diff.spawnMultiplier;
+      hp = (520 + this.wave * 95) * diff.spawnMultiplier * dynHpScale;
       speed = 108 * sMult;
       scoreValue = 2000;
       this.callouts.spawn(clamped.x, clamped.y - 60, 'PRISM EMPRESS', '#f97316', 1.35);
-      this.sound.playTelegraph();
+      this.sound.setMusicIntensity('boss', this.activeLevelId);
+      this.sound.playBossSpawn();
     } else if (kind === 'dreadnought') {
       radius = 54;
-      hp = (620 + this.wave * 105) * diff.spawnMultiplier;
+      hp = (620 + this.wave * 105) * diff.spawnMultiplier * dynHpScale;
       speed = 86 * sMult;
       scoreValue = 2600;
       this.callouts.spawn(clamped.x, clamped.y - 64, 'VOID DREADNOUGHT', '#38bdf8', 1.35);
-      this.sound.playTelegraph();
+      this.sound.setMusicIntensity('boss', this.activeLevelId);
+      this.sound.playBossSpawn();
     }
 
     this.enemies.push({
@@ -1661,6 +2688,10 @@ export class SolarWingEngine {
   private updateEnemies(dt: number): void {
     this.enemyGrid.clear();
     const p = this.player;
+    const aggScale =
+      this.difficulty === 'dynamic'
+        ? getDynamicDifficultyMultipliers(this.dynamicState.tier).aggressionMultiplier
+        : 1;
 
     for (let i = 0; i < this.enemies.length; i++) {
       const e = this.enemies[i];
@@ -1693,7 +2724,7 @@ export class SolarWingEngine {
       const nx = dx / dist;
       const ny = dy / dist;
 
-      e.cooldown = Math.max(0, e.cooldown - dt);
+      e.cooldown = Math.max(0, e.cooldown - dt * aggScale);
 
       // Soft separation via spatial hash grid
       let sepX = 0;
@@ -1755,7 +2786,7 @@ export class SolarWingEngine {
           if (e.stateTimer <= 0) {
             e.state = 'attack';
             e.stateTimer = 0.36;
-            const dashSpd = 820 * this.wavePlan.speedMultiplier;
+            const dashSpd = 820 * this.wavePlan.speedMultiplier * (1 + (aggScale - 1) * 0.35);
             e.vx = Math.cos(e.angle) * dashSpd;
             e.vy = Math.sin(e.angle) * dashSpd;
           }
@@ -2055,7 +3086,7 @@ export class SolarWingEngine {
 
       // Contact damage with player (unless player dashing or invulnerable)
       if (p.invulnTimer <= 0 && p.dashActiveTimer <= 0 && this.defeatBeatTimer <= 0) {
-        const hitDist = e.radius + p.radius - 3;
+        const hitDist = Math.max(8, e.radius + p.radius - 3 - this.stats.hitboxReduction);
         if (dx * dx + dy * dy <= hitDist * hitDist) {
           this.hurtPlayer(e.x, e.y, getEnemyDisplayName(e.kind));
         }
@@ -2102,6 +3133,43 @@ export class SolarWingEngine {
       if (pr.life <= 0) {
         pr.active = false;
         continue;
+      }
+
+      // Skin accessibility: smart homing guidance on player bolts
+      if (pr.fromPlayer && pr.homing > 0 && !pr.reflected && this.enemies.length > 0) {
+        const speed = Math.hypot(pr.vx, pr.vy);
+        if (speed > 10) {
+          let bestEnemy: Enemy | null = null;
+          let bestDistSq = 460 * 460;
+          const dirX = pr.vx / speed;
+          const dirY = pr.vy / speed;
+          for (let j = 0; j < this.enemies.length; j++) {
+            const candidate = this.enemies[j];
+            if (candidate.state === 'ko') continue;
+            const edx = candidate.x - pr.x;
+            const edy = candidate.y - pr.y;
+            const dSq = edx * edx + edy * edy;
+            if (dSq < bestDistSq && dSq > 1) {
+              const dist = Math.sqrt(dSq);
+              const forwardDot = (edx / dist) * dirX + (edy / dist) * dirY;
+              if (forwardDot > 0.2) {
+                bestDistSq = dSq;
+                bestEnemy = candidate;
+              }
+            }
+          }
+          if (bestEnemy) {
+            const curAngle = Math.atan2(pr.vy, pr.vx);
+            const targetAngle = Math.atan2(bestEnemy.y - pr.y, bestEnemy.x - pr.x);
+            let diff = targetAngle - curAngle;
+            while (diff > Math.PI) diff -= Math.PI * 2;
+            while (diff < -Math.PI) diff += Math.PI * 2;
+            const maxTurn = pr.homing * dt;
+            const nextAngle = curAngle + Math.max(-maxTurn, Math.min(maxTurn, diff));
+            pr.vx = Math.cos(nextAngle) * speed;
+            pr.vy = Math.sin(nextAngle) * speed;
+          }
+        }
       }
 
       pr.x += pr.vx * dt;
@@ -2170,18 +3238,98 @@ export class SolarWingEngine {
           if (absorbed) continue;
         }
 
-        // Enemy projectile vs player
-        if (p.invulnTimer <= 0 && p.dashActiveTimer <= 0 && this.defeatBeatTimer <= 0) {
+        // Enemy projectile vs player (hit or harsh-situation Close Call graze)
+        if (this.defeatBeatTimer <= 0) {
           const dx = pr.x - p.x;
           const dy = pr.y - p.y;
-          const hitR = pr.radius + p.radius - 4;
-          if (dx * dx + dy * dy <= hitR * hitR) {
+          const distSq = dx * dx + dy * dy;
+          const hitR = Math.max(5, pr.radius + p.radius - 4 - this.stats.hitboxReduction);
+          const grazeR = pr.radius + p.radius + 20;
+
+          if (p.invulnTimer <= 0 && p.dashActiveTimer <= 0 && distSq <= hitR * hitR) {
             pr.active = false;
             this.hurtPlayer(pr.x, pr.y, this.getThreatNameNear(pr.x, pr.y));
+          } else if (!pr.grazed && distSq <= grazeR * grazeR && distSq > hitR * hitR) {
+            pr.grazed = true;
+            if (this.closeCallCooldown <= 0) {
+              const projSpeed = Math.hypot(pr.vx, pr.vy);
+              const harshSituation =
+                p.hp <= 2 ||
+                p.dashActiveTimer > 0 ||
+                projSpeed >= 340 ||
+                this.countImmediateThreats(p.x, p.y) >= 2;
+              if (harshSituation) {
+                this.triggerCloseCall(p.x, p.y);
+              }
+            }
           }
         }
       }
     }
+  }
+
+  private countImmediateThreats(x: number, y: number): number {
+    let threats = 0;
+    const pItems = this.projectiles.items;
+    for (let i = 0; i < pItems.length; i++) {
+      const pr = pItems[i];
+      if (!pr.active || pr.fromPlayer) continue;
+      const dx = pr.x - x;
+      const dy = pr.y - y;
+      if (dx * dx + dy * dy <= 165 * 165) {
+        threats += 1;
+        if (threats >= 3) return threats;
+      }
+    }
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
+      if (e.state === 'ko') continue;
+      const dx = e.x - x;
+      const dy = e.y - y;
+      const limit = e.state === 'windup' ? 240 : 125;
+      if (dx * dx + dy * dy <= limit * limit) {
+        threats += 1;
+        if (threats >= 3) return threats;
+      }
+    }
+    return threats;
+  }
+
+  private triggerCloseCall(x: number, y: number): void {
+    this.closeCallCooldown = 0.78;
+    this.closeCalls += 1;
+    const mult = this.getEffectiveScoreMultiplier();
+    const bonus = Math.round((150 + this.combo * 25) * mult);
+    this.score += bonus;
+    if (this.score > this.bestScore) {
+      this.bestScore = this.score;
+      this.saveBestScore(this.bestScore);
+    }
+    this.player.novaCharge = Math.min(100, this.player.novaCharge + 12 * this.stats.novaChargeGain);
+    this.sound.playCloseCall();
+    this.callouts.spawn(x, y - 34, `CLOSE CALL +${bonus}`, '#38bdf8', 1.25);
+
+    for (let i = 0; i < 10; i++) {
+      const a = (i / 10) * Math.PI * 2;
+      const spd = 115 + Math.random() * 145;
+      this.particles.spawn(
+        x,
+        y,
+        Math.cos(a) * spd,
+        Math.sin(a) * spd,
+        0.32,
+        4.4,
+        0.2,
+        i % 2 === 0 ? '#38bdf8' : '#fbbf24',
+        0.9,
+        2,
+        a
+      );
+    }
+
+    this.callbacks.onCloseCall?.(bonus, this.score);
+    this.syncRunPoints(false);
+    this.emitHud(true);
   }
 
   private getThreatNameNear(x: number, y: number): string {
@@ -2209,7 +3357,12 @@ export class SolarWingEngine {
       this.enemiesDefeated += 1;
       this.combo = Math.min(MAX_COMBO, this.combo + 1);
       this.comboTimer = COMBO_DECAY_SECONDS;
-      const gained = calculateKillScore(e.scoreValue, this.combo, this.difficulty);
+      const gained = calculateKillScore(
+        e.scoreValue,
+        this.combo,
+        this.difficulty,
+        this.difficulty === 'dynamic' ? this.dynamicState.tier : 0
+      );
       this.score += gained;
       if (this.score > this.bestScore) {
         this.bestScore = this.score;
@@ -2272,13 +3425,30 @@ export class SolarWingEngine {
     this.damageTaken += 1;
     this.waveDamageTaken += 1;
     this.lastDamageSource = sourceName;
-    this.botScore += Math.round(350 * getDifficultyDef(this.difficulty).scoreMultiplier);
-    p.invulnTimer = 1.05;
+    this.botScore += Math.round(350 * this.getEffectiveScoreMultiplier());
+    p.invulnTimer = 1.05 + this.stats.invulnBonus;
     p.hitFlash = 0.18;
     p.scaleX = 1.3;
     p.scaleY = 0.72;
     this.combo = 1;
     this.comboTimer = 0;
+
+    // 1M Skin Accessibility: Solar Aegis clears nearby enemy bullets on impact
+    if (this.stats.emergencyAegis && p.hp > 0) {
+      this.spawnNovaRing(p.x, p.y, 240, '#fbbf24');
+      this.callouts.spawn(p.x, p.y - 34, 'SOLAR AEGIS', '#fbbf24', 1.15);
+      this.sound.playAegisShockwave();
+      const pItems = this.projectiles.items;
+      for (let i = 0; i < pItems.length; i++) {
+        const pr = pItems[i];
+        if (!pr.active || pr.fromPlayer) continue;
+        const pdx = pr.x - p.x;
+        const pdy = pr.y - p.y;
+        if (pdx * pdx + pdy * pdy <= 240 * 240) {
+          pr.active = false;
+        }
+      }
+    }
 
     const dx = p.x - sourceX;
     const dy = p.y - sourceY;
@@ -2320,8 +3490,28 @@ export class SolarWingEngine {
     const bossHpRemainingPct = boss ? Math.max(0, Math.round((boss.hp / boss.maxHp) * 100)) : 0;
     const levelDef = getLevelById(this.activeLevelId);
 
+    if (outcome === 'victory') {
+      const clearBonus = Math.round(1000 * this.getEffectiveScoreMultiplier());
+      this.score += clearBonus;
+      if (this.score > this.bestScore) {
+        this.bestScore = this.score;
+        this.saveBestScore(this.bestScore);
+      }
+    }
+    this.syncRunPoints(true);
+
+    const activeChallengeId = this.getActiveChallengeId();
+    const challengeBonusPoints =
+      outcome === 'victory' && activeChallengeId === 'stock_nightmare'
+        ? CHALLENGE_CLEAR_BONUS_POINTS
+        : 0;
+
     const summary: RunSummary = {
       outcome,
+      mode: 'solo',
+      roomCode: null,
+      mvpName: null,
+      squadStandings: [],
       score: this.score,
       bestScore: this.bestScore,
       waveReached: this.wave,
@@ -2329,10 +3519,15 @@ export class SolarWingEngine {
       levelName: levelDef.name,
       enemiesDefeated: this.enemiesDefeated,
       shotsReflected: this.shotsReflected,
+      closeCalls: this.closeCalls,
+      pointsEarned: this.creditedRunScore + challengeBonusPoints,
       clearTimeSeconds: Math.round(this.runElapsed),
       damageTaken: this.damageTaken,
       bossHpRemainingPct,
       difficulty: this.difficulty,
+      skinId: this.getActiveSkinId(),
+      challengeId: activeChallengeId,
+      challengeBonusPoints,
       eliminatedBy: outcome === 'defeat' ? this.lastDamageSource : null,
       botScore: this.botScore,
       hasNextLevel: outcome === 'victory' && levelDef.id < 3 && !this.endlessMode,
@@ -2462,14 +3657,57 @@ export class SolarWingEngine {
     const now = performance.now();
     if (!force && now - this.lastHudEmitTime < 85) return;
 
-    const boss = this.enemies.find((e) => isBossKind(e.kind) && e.state !== 'ko');
-    const enemiesRemaining = this.waveSpawnRemaining + this.enemies.filter((e) => e.state !== 'ko').length;
-    const dashReadyRatio = 1 - Math.min(1, this.player.dashCooldownTimer / this.stats.dashCooldown);
+    const isCoop = this.mode === 'coop';
+    const localNet = isCoop && this.coopLocalPilotId ? this.coopPilots.get(this.coopLocalPilotId) : undefined;
+    const boss = isCoop ? null : this.enemies.find((e) => isBossKind(e.kind) && e.state !== 'ko');
+    const enemiesRemaining = isCoop
+      ? this.coopEnemiesRemaining
+      : this.waveSpawnRemaining + this.enemies.filter((e) => e.state !== 'ko').length;
+    const dashReadyRatio = localNet
+      ? localNet.dashReady
+      : 1 - Math.min(1, this.player.dashCooldownTimer / this.stats.dashCooldown);
     const levelDef = getLevelById(this.activeLevelId);
 
+    const bossName = isCoop ? this.coopBossName : boss ? getEnemyDisplayName(boss.kind).toUpperCase() : null;
+    const bossHpRatio = isCoop
+      ? this.coopBossMaxHp > 0
+        ? Math.max(0, this.coopBossHp / this.coopBossMaxHp)
+        : 0
+      : boss
+        ? Math.max(0, boss.hp / boss.maxHp)
+        : 0;
+    const bossHpText = isCoop
+      ? this.coopBossName && this.coopBossMaxHp > 0
+        ? `${this.coopBossHp} / ${this.coopBossMaxHp}`
+        : null
+      : boss
+        ? `${Math.max(0, Math.ceil(boss.hp))} / ${Math.round(boss.maxHp)}`
+        : null;
+
+    const squadPilots = isCoop
+      ? Array.from(this.coopPilots.values())
+          .sort((a, b) => a.slot - b.slot)
+          .map(({ targetX: _tx, targetY: _ty, targetAngle: _ta, prevDash: _pd, hitFlash: _hf, ...rest }) => rest)
+      : [];
+
+    const squadSignature = squadPilots.map((p) => `${p.id}:${p.hp}:${p.alive ? 1 : 0}:${p.score}`).join(',');
+
+    const activeDynamicTier = isCoop ? this.coopDynamicTier : this.dynamicState.tier;
+    const activeDynamicStreak = isCoop ? this.coopDynamicStreakSeconds : this.dynamicState.streakSeconds;
+    const activeDynamicMult = getDynamicDifficultyMultipliers(activeDynamicTier);
+    const dynamicHpBonusPct = activeDynamicMult.hpBonusPct;
+    const dynamicAggressionBonusPct = activeDynamicMult.aggressionBonusPct;
+
+    const activeSkinId = this.getActiveSkinId();
+    const activeChallengeId = this.getActiveChallengeId();
+
     const key = [
+      this.mode,
+      this.coopRoomCode || '',
       this.phase,
       this.outcome,
+      this.coopLocalAlive ? 1 : 0,
+      this.coopWaitingUpgrade ? 1 : 0,
       this.player.hp,
       this.stats.maxHp,
       Math.round(this.player.ghostHp * 10),
@@ -2480,11 +3718,18 @@ export class SolarWingEngine {
       this.activeLevelId,
       enemiesRemaining,
       Math.round(this.player.novaCharge),
-      boss ? Math.round(boss.hp) : -1,
+      bossName || '',
+      bossHpText || '',
       this.sound.isMuted(),
       this.autoFire,
-      this.wingmen.length,
+      localNet ? localNet.wingmen : this.wingmen.length,
       this.difficulty,
+      activeDynamicTier,
+      Math.floor(activeDynamicStreak),
+      activeSkinId,
+      activeChallengeId || '',
+      this.closeCalls,
+      squadSignature,
     ].join('|');
 
     if (!force && key === this.lastHudKey) return;
@@ -2494,6 +3739,11 @@ export class SolarWingEngine {
     this.callbacks.onHudChange({
       phase: this.phase,
       outcome: this.outcome,
+      mode: this.mode,
+      roomCode: this.coopRoomCode,
+      localAlive: this.coopLocalAlive,
+      waitingForSquadUpgrade: this.coopWaitingUpgrade,
+      squadPilots,
       hp: this.player.hp,
       maxHp: this.stats.maxHp,
       ghostHp: this.player.ghostHp,
@@ -2508,15 +3758,22 @@ export class SolarWingEngine {
       enemiesRemaining,
       dashReadyRatio,
       novaCharge: Math.round(this.player.novaCharge),
-      bossName: boss ? getEnemyDisplayName(boss.kind).toUpperCase() : null,
-      bossHpRatio: boss ? Math.max(0, boss.hp / boss.maxHp) : 0,
-      bossHpText: boss ? `${Math.max(0, Math.ceil(boss.hp))} / ${Math.round(boss.maxHp)}` : null,
+      bossName,
+      bossHpRatio,
+      bossHpText,
       upgradeChoices: this.upgradeChoices,
       activeUpgrades: { ...this.upgrades },
       isMuted: this.sound.isMuted(),
       autoFire: this.autoFire,
-      wingmanCount: this.wingmen.length,
+      wingmanCount: localNet ? localNet.wingmen : this.wingmen.length,
       difficulty: this.difficulty,
+      dynamicTier: activeDynamicTier,
+      dynamicStreakSeconds: Math.round(activeDynamicStreak * 10) / 10,
+      dynamicHpBonusPct,
+      dynamicAggressionBonusPct,
+      equippedSkin: activeSkinId,
+      challengeId: activeChallengeId,
+      closeCalls: this.closeCalls,
     });
   }
 
@@ -2544,32 +3801,13 @@ export class SolarWingEngine {
     ctx.save();
     ctx.scale(this.dpr, this.dpr);
 
-    // 1. Deep Atmospheric Sector Backdrop (60% calm background field)
-    ctx.fillStyle = levelDef.bgColor;
-    ctx.fillRect(0, 0, this.width, this.height);
-
-    // Cached radial horizon glow (zero allocation per frame)
-    if (this.horizonGrad) {
-      ctx.fillStyle = this.horizonGrad;
-      ctx.fillRect(0, 0, this.width, this.height);
-    }
-
     // Camera Shake (trauma * trauma)
     const shakeMag = this.trauma * this.trauma * 18;
     const shakeX = shakeMag > 0.1 ? (Math.random() * 2 - 1) * shakeMag : 0;
     const shakeY = shakeMag > 0.1 ? (Math.random() * 2 - 1) * shakeMag : 0;
 
-    // 2. Parallax Stars (world-space with depth factor)
-    for (let i = 0; i < this.stars.length; i++) {
-      const s = this.stars[i];
-      const sx = this.width * 0.5 + (s.x - this.camX * s.depth) + shakeX * 0.4;
-      const sy = this.height * 0.5 + (s.y - this.camY * s.depth) + shakeY * 0.4;
-      if (sx < -10 || sx > this.width + 10 || sy < -10 || sy > this.height + 10) continue;
-      ctx.globalAlpha = s.alpha;
-      ctx.fillStyle = s.warm ? levelDef.accent : '#94a3b8';
-      ctx.fillRect(sx, sy, s.size, s.size);
-    }
-    ctx.globalAlpha = 1;
+    // 1 & 2. Dynamic Level-Based Cosmic Environment (Cached Nebula + Parallax Landmarks + Starfield)
+    this.cosmicEnv.render(ctx, this.camX, this.camY, shakeX, shakeY);
 
     // Enter World Transform
     ctx.save();
@@ -2583,6 +3821,15 @@ export class SolarWingEngine {
     if (this.phase === 'title') {
       this.renderTitleGliders(ctx);
       this.renderParticles(ctx);
+    } else if (this.mode === 'coop') {
+      this.renderCoopPickups(ctx);
+      this.renderNovaRings(ctx);
+      this.renderAfterimages(ctx);
+      this.renderEnemies(ctx);
+      this.renderCoopSquadron(ctx);
+      this.renderCoopProjectiles(ctx);
+      this.renderParticles(ctx);
+      this.renderCallouts(ctx);
     } else {
       this.renderOrbs(ctx);
       this.renderRepairCells(ctx);
@@ -2598,9 +3845,12 @@ export class SolarWingEngine {
 
     ctx.restore();
 
-    // 5. Screen-space Reticle (in playing state) & Low-HP Peripheral Vignette
+    // 5. Screen-space Reticle (in playing state), Off-screen Teammate Arrows & Low-HP Vignette
     if (this.phase === 'playing') {
-      if (this.player.hp <= 2 && this.vignetteGrad) {
+      if (this.mode === 'coop') {
+        this.renderCoopOffscreenIndicators(ctx);
+      }
+      if (this.player.hp <= 2 && this.coopLocalAlive && this.vignetteGrad) {
         const pulse = 0.65 + Math.sin(performance.now() * 0.008) * 0.35;
         ctx.save();
         ctx.globalAlpha = pulse;
@@ -2608,10 +3858,211 @@ export class SolarWingEngine {
         ctx.fillRect(0, 0, this.width, this.height);
         ctx.restore();
       }
-      this.renderReticle(ctx);
+      if (this.coopLocalAlive || this.mode === 'solo') {
+        this.renderReticle(ctx);
+      }
     }
 
     ctx.restore();
+  }
+
+  private renderCoopPickups(ctx: CanvasRenderingContext2D): void {
+    for (const pk of this.coopPickups) {
+      ctx.save();
+      ctx.translate(pk.x, pk.y);
+      if (pk.kind === 'repair') {
+        ctx.fillStyle = '#34d399';
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.arc(0, 0, 9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#0b111e';
+        ctx.fillRect(-4.5, -1.5, 9, 3);
+        ctx.fillRect(-1.5, -4.5, 3, 9);
+      } else {
+        ctx.fillStyle = '#fbbf24';
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(0, -6.5);
+        ctx.lineTo(5.5, 0);
+        ctx.lineTo(0, 6.5);
+        ctx.lineTo(-5.5, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+  }
+
+  private renderCoopProjectiles(ctx: CanvasRenderingContext2D): void {
+    for (const pr of this.coopProjTargets.values()) {
+      ctx.save();
+      ctx.translate(pr.x, pr.y);
+      ctx.rotate(Math.atan2(pr.vy, pr.vx));
+      if (pr.fromPlayer) {
+        ctx.fillStyle = pr.color;
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, pr.radius * 1.9, pr.radius * 0.85, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = pr.color;
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        ctx.arc(0, 0, pr.radius, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#ffffff';
+        ctx.beginPath();
+        ctx.arc(0, 0, pr.radius * 0.42, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  private renderCoopSquadron(ctx: CanvasRenderingContext2D): void {
+    for (const p of this.coopPilots.values()) {
+      const isLocal = p.id === this.coopLocalPilotId;
+
+      if (!p.alive) {
+        // Downed Pilot Revive Beacon Ring & Progress Arc
+        ctx.save();
+        ctx.translate(p.x, p.y);
+        ctx.strokeStyle = 'rgba(251, 113, 133, 0.72)';
+        ctx.lineWidth = 2.5;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 34, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        if (p.reviveProgress > 0) {
+          ctx.strokeStyle = '#34d399';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.arc(0, 0, 38, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * p.reviveProgress);
+          ctx.stroke();
+        }
+
+        ctx.globalAlpha = 0.5;
+        ctx.fillStyle = p.color;
+        ctx.beginPath();
+        ctx.arc(0, 0, 10, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.globalAlpha = 0.92;
+        ctx.font = '700 12px "Barlow Condensed", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 3;
+        const label = p.reviveProgress > 0 ? `REVIVING ${p.name}` : `REVIVE ${p.name}`;
+        ctx.strokeText(label, 0, -44);
+        ctx.fillStyle = p.reviveProgress > 0 ? '#34d399' : '#fda4af';
+        ctx.fillText(label, 0, -44);
+        ctx.restore();
+        continue;
+      }
+
+      // Orbiting visual wingmen indicators matching upgrade count
+      for (let w = 0; w < p.wingmen; w++) {
+        const oa = this.runElapsed * 1.9 + (w * Math.PI * 2) / Math.max(1, p.wingmen);
+        const wx = p.x + Math.cos(oa) * 52;
+        const wy = p.y + Math.sin(oa) * 52;
+        ctx.save();
+        ctx.translate(wx, wy);
+        ctx.rotate(p.angle);
+        ctx.fillStyle = '#38bdf8';
+        ctx.strokeStyle = '#0b111e';
+        ctx.lineWidth = 1.8;
+        ctx.beginPath();
+        ctx.moveTo(11, 0);
+        ctx.lineTo(-7, -6);
+        ctx.lineTo(-3, 0);
+        ctx.lineTo(-7, 6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.translate(p.x, p.y);
+
+      if (isLocal && p.nova >= 100) {
+        ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+        ctx.lineWidth = 2;
+        ctx.setLineDash([6, 6]);
+        ctx.beginPath();
+        ctx.arc(0, 0, 26, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      if (p.invuln > 0 && p.dash <= 0 && Math.floor(p.invuln * 18) % 2 === 0) {
+        ctx.globalAlpha = 0.55;
+      }
+
+      ctx.save();
+      ctx.rotate(p.angle);
+      drawPilotCraft(ctx, {
+        skin: p.skin || (isLocal ? this.equippedSkin : 'solar_default'),
+        pilotColor: p.color,
+        dashing: p.dash > 0,
+        hitFlash: p.hitFlash > 0,
+        time: this.runElapsed || this.titleTime,
+      });
+      ctx.restore();
+
+      // Callsign Tag
+      ctx.globalAlpha = isLocal ? 0.85 : 0.95;
+      ctx.font = '700 12px "Inter", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.strokeStyle = '#0b111e';
+      ctx.lineWidth = 3;
+      ctx.strokeText(p.name, 0, 28);
+      ctx.fillStyle = p.color;
+      ctx.fillText(p.name, 0, 28);
+      ctx.restore();
+    }
+  }
+
+  private renderCoopOffscreenIndicators(ctx: CanvasRenderingContext2D): void {
+    const pad = 42;
+    for (const p of this.coopPilots.values()) {
+      if (p.id === this.coopLocalPilotId || !p.connected) continue;
+      const sx = this.width * 0.5 + (p.x - this.camX);
+      const sy = this.height * 0.5 + (p.y - this.camY);
+      if (sx >= pad && sx <= this.width - pad && sy >= pad && sy <= this.height - pad) {
+        continue;
+      }
+      const angle = Math.atan2(p.y - this.camY, p.x - this.camX);
+      const cx = Math.max(pad, Math.min(this.width - pad, sx));
+      const cy = Math.max(pad, Math.min(this.height - pad, sy));
+
+      ctx.save();
+      ctx.translate(cx, cy);
+      ctx.rotate(angle);
+      ctx.fillStyle = p.alive ? p.color : '#f43f5e';
+      ctx.strokeStyle = '#0b111e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(11, 0);
+      ctx.lineTo(-7, -7);
+      ctx.lineTo(-3, 0);
+      ctx.lineTo(-7, 7);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
   }
 
   private renderArenaGrid(ctx: CanvasRenderingContext2D, gridColor: string, accent: string): void {
@@ -2827,6 +4278,24 @@ export class SolarWingEngine {
     ctx.save();
     ctx.translate(p.x, p.y);
 
+    // Skin Accessibility: 360 Threat Proximity Halo
+    if (this.stats.threatHalo && this.phase === 'playing') {
+      const nearest = this.findNearestEnemy(p.x, p.y);
+      if (nearest) {
+        const ndx = nearest.x - p.x;
+        const ndy = nearest.y - p.y;
+        const ndist = Math.hypot(ndx, ndy);
+        if (ndist > 1 && ndist < 260) {
+          const threatAngle = Math.atan2(ndy, ndx);
+          ctx.strokeStyle = 'rgba(244, 63, 94, 0.72)';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.arc(0, 0, 34, threatAngle - 0.52, threatAngle + 0.52);
+          ctx.stroke();
+        }
+      }
+    }
+
     // Subtle gaze-routed diegetic Nova Ready Halo
     if (p.novaCharge >= 100) {
       ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
@@ -2844,32 +4313,33 @@ export class SolarWingEngine {
     }
 
     ctx.rotate(p.angle);
+
+    const activeSkinId = this.getActiveSkinId();
+
+    // Skin Accessibility: Precision Aim Sightline Guide
+    if (this.stats.aimSightline && this.phase === 'playing') {
+      const skinAccent = getSkinById(activeSkinId).accentColor;
+      ctx.save();
+      ctx.globalAlpha = 0.34;
+      ctx.strokeStyle = skinAccent;
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([7, 7]);
+      ctx.beginPath();
+      ctx.moveTo(24, 0);
+      ctx.lineTo(220, 0);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     ctx.scale(p.scaleX, p.scaleY);
 
-    // Solar Wing Delta Craft
-    const fill = p.hitFlash > 0 ? '#f43f5e' : p.dashActiveTimer > 0 ? '#fbbf24' : '#f8fafc';
-    ctx.fillStyle = fill;
-    ctx.strokeStyle = '#0b111e';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.moveTo(22, 0);
-    ctx.lineTo(-13, -15);
-    ctx.lineTo(-6, -4);
-    ctx.lineTo(-15, 0);
-    ctx.lineTo(-6, 4);
-    ctx.lineTo(-13, 15);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-
-    // Canopy Accent
-    ctx.fillStyle = p.dashActiveTimer > 0 ? '#f8fafc' : '#f59e0b';
-    ctx.beginPath();
-    ctx.moveTo(10, 0);
-    ctx.lineTo(-2, -4.5);
-    ctx.lineTo(-2, 4.5);
-    ctx.closePath();
-    ctx.fill();
+    drawPilotCraft(ctx, {
+      skin: activeSkinId,
+      dashing: p.dashActiveTimer > 0,
+      hitFlash: p.hitFlash > 0,
+      time: this.runElapsed || this.titleTime,
+    });
 
     ctx.restore();
   }

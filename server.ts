@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import http from 'node:http';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -7,8 +8,22 @@ import {
   createEmptyProgress,
   mergePlayerProgress,
   sanitizeProgress,
-} from './src/game/achievements';
-import type { PlayerProgress } from './src/game/types';
+} from './src/game/achievements.ts';
+import type { FriendsSnapshot, GlobalLeaderboardEntry, PlayerProgress } from './src/game/types.ts';
+import { MultiplayerCoordinator } from './src/server/multiplayer.ts';
+import {
+  PILOT_SESSION_COOKIE,
+  PILOT_TOKEN_TTL_MS,
+  buildClearedPartitionedCookie,
+  buildPartitionedSessionCookie,
+  parseCookieHeader,
+  signPilotToken,
+  verifyMutationOriginOrHeader,
+  verifyPilotToken,
+  type PilotTokenPayload,
+} from './src/server/authHelpers.ts';
+import { registerSpotifyRoutes } from './src/server/spotify.ts';
+import { registerYtMusicRoutes } from './src/server/ytmusic.ts';
 
 interface StoredUser {
   id: string;
@@ -17,6 +32,9 @@ interface StoredUser {
   salt: string;
   passcodeHash: string;
   progress: PlayerProgress;
+  friends?: string[];
+  friendRequestsIn?: string[];
+  friendRequestsOut?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -38,7 +56,7 @@ const SESSION_SECRET =
     : crypto.randomBytes(32);
 
 const USERNAME_RE = /^[A-Za-z0-9_-]{3,24}$/;
-const TOKEN_TTL_MS = 1000 * 60 * 60 * 24 * 14; // 14 days
+const TOKEN_TTL_MS = PILOT_TOKEN_TTL_MS;
 
 let storeCache: ProfileStore | null = null;
 let writeQueue: Promise<void> = Promise.resolve();
@@ -86,44 +104,32 @@ function verifyPasscode(passcode: string, salt: string, storedHex: string): bool
   return crypto.timingSafeEqual(derived, stored);
 }
 
-interface TokenPayload {
-  uid: string;
-  username: string;
-  exp: number;
+function signToken(payload: PilotTokenPayload): string {
+  return signPilotToken(payload, SESSION_SECRET);
 }
 
-function signToken(payload: TokenPayload): string {
-  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
-  const sig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest('base64url');
-  return `${body}.${sig}`;
+function verifyToken(token: string): PilotTokenPayload | null {
+  return verifyPilotToken(token, SESSION_SECRET);
 }
 
-function verifyToken(token: string): TokenPayload | null {
-  const parts = token.split('.');
-  if (parts.length !== 2) return null;
-  const [body, sig] = parts;
-  if (!body || !sig) return null;
+function setPilotSessionCookie(res: Response, token: string): void {
+  res.append(
+    'Set-Cookie',
+    buildPartitionedSessionCookie(PILOT_SESSION_COOKIE, token, Math.floor(TOKEN_TTL_MS / 1000))
+  );
+}
 
-  const expectedSig = crypto.createHmac('sha256', SESSION_SECRET).update(body).digest();
-  let providedSig: Buffer;
-  try {
-    providedSig = Buffer.from(sig, 'base64url');
-  } catch {
-    return null;
-  }
-  if (expectedSig.length !== providedSig.length) return null;
-  if (!crypto.timingSafeEqual(expectedSig, providedSig)) return null;
+function clearPilotSessionCookie(res: Response): void {
+  res.append('Set-Cookie', buildClearedPartitionedCookie(PILOT_SESSION_COOKIE));
+}
 
-  try {
-    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as TokenPayload;
-    if (!parsed || typeof parsed.uid !== 'string' || typeof parsed.exp !== 'number') {
-      return null;
-    }
-    if (Date.now() > parsed.exp) return null;
-    return parsed;
-  } catch {
-    return null;
-  }
+function checkRequestOriginOrHeader(req: Request): boolean {
+  return verifyMutationOriginOrHeader({
+    origin: req.header('origin'),
+    host: req.header('host'),
+    xForwardedHost: req.header('x-forwarded-host'),
+    xRequestedWith: req.header('x-requested-with'),
+  });
 }
 
 // Simple sliding-window auth attempt limiter
@@ -154,25 +160,57 @@ interface AuthedRequest extends Request {
   authUser?: StoredUser;
 }
 
-function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+function resolvePilotAuth(req: Request): {
+  user: StoredUser | null;
+  viaCookie: boolean;
+  hadInvalidCookie: boolean;
+} {
+  const store = loadStore();
   const header = req.header('authorization') || '';
   const match = /^Bearer\s+(.+)$/i.exec(header.trim());
-  if (!match) {
+  if (match) {
+    const payload = verifyToken(match[1]);
+    if (payload) {
+      const bearerUser = store.users[payload.uid];
+      if (bearerUser) {
+        return { user: bearerUser, viaCookie: false, hadInvalidCookie: false };
+      }
+    }
+  }
+
+  const cookies = parseCookieHeader(req.header('cookie'));
+  const cookieToken = cookies[PILOT_SESSION_COOKIE];
+  if (!cookieToken) {
+    return { user: null, viaCookie: false, hadInvalidCookie: false };
+  }
+
+  const cookiePayload = verifyToken(cookieToken);
+  if (!cookiePayload) {
+    return { user: null, viaCookie: false, hadInvalidCookie: true };
+  }
+
+  const cookieUser = store.users[cookiePayload.uid];
+  if (!cookieUser) {
+    return { user: null, viaCookie: false, hadInvalidCookie: true };
+  }
+
+  return { user: cookieUser, viaCookie: true, hadInvalidCookie: false };
+}
+
+function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
+  const resolved = resolvePilotAuth(req);
+  if (!resolved.user) {
+    if (resolved.hadInvalidCookie) {
+      clearPilotSessionCookie(res);
+    }
     res.status(401).json({ error: 'Authentication required' });
     return;
   }
-  const payload = verifyToken(match[1]);
-  if (!payload) {
-    res.status(401).json({ error: 'Session expired or invalid' });
+  if (resolved.viaCookie && req.method !== 'GET' && !checkRequestOriginOrHeader(req)) {
+    res.status(403).json({ error: 'Invalid request origin.' });
     return;
   }
-  const store = loadStore();
-  const user = store.users[payload.uid];
-  if (!user) {
-    res.status(401).json({ error: 'Account not found' });
-    return;
-  }
-  req.authUser = user;
+  req.authUser = resolved.user;
   next();
 }
 
@@ -195,11 +233,117 @@ function validateCredentials(body: unknown): { username: string; passcode: strin
 
 async function startServer() {
   const app = express();
+  const server = http.createServer(app);
+  const areFriends = (aUsername: string, bUsername: string): boolean => {
+    const store = loadStore();
+    const aKey = aUsername.trim().toLowerCase();
+    const bKey = bUsername.trim().toLowerCase();
+    const aUser = Object.values(store.users).find((u) => u.usernameKey === aKey);
+    if (!aUser || !Array.isArray(aUser.friends)) return false;
+    return aUser.friends.includes(bKey);
+  };
+  const multiplayer = new MultiplayerCoordinator({
+    verifyAuthToken: (token) => {
+      const payload = verifyToken(token);
+      return payload ? { uid: payload.uid, username: payload.username } : null;
+    },
+    areFriends,
+  });
+
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
+  server.on('upgrade', (req, socket, head) => {
+    if (req.url && req.url.startsWith('/ws')) {
+      multiplayer.handleUpgrade(req, socket, head);
+    } else if (req.url && req.url.startsWith('/__vite_hmr')) {
+      // Handled by Vite dev WebSocket listener attached to the same HTTP server
+      return;
+    } else {
+      socket.destroy();
+    }
+  });
+
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true });
+  });
+
+  registerSpotifyRoutes(app, SESSION_SECRET, PORT);
+  registerYtMusicRoutes(app);
+
+  app.get('/api/rooms', (_req, res) => {
+    res.json({ rooms: multiplayer.listOpenRooms() });
+  });
+
+  app.get('/api/rooms/:code', (req, res) => {
+    const code = String(req.params.code || '').replace(/[^A-Za-z0-9]/g, '').slice(0, 8);
+    if (!code) {
+      res.status(400).json({ error: 'Invalid room code' });
+      return;
+    }
+    const room = multiplayer.getRoomSummary(code);
+    if (!room) {
+      res.status(404).json({ error: 'Room not found' });
+      return;
+    }
+    res.json({ room });
+  });
+
+  app.get('/api/leaderboard', (_req: Request, res: Response) => {
+    const store = loadStore();
+    const signedInUsers = Object.values(store.users).filter(
+      (u) => u && typeof u.username === 'string' && u.username.length > 0 && u.progress?.stats
+    );
+
+    signedInUsers.sort((a, b) => {
+      const scoreDiff = (b.progress.stats.bestScore || 0) - (a.progress.stats.bestScore || 0);
+      if (scoreDiff !== 0) return scoreDiff;
+      const winDiff = (b.progress.stats.victories || 0) - (a.progress.stats.victories || 0);
+      if (winDiff !== 0) return winDiff;
+      const killDiff =
+        (b.progress.stats.totalEnemiesDefeated || 0) - (a.progress.stats.totalEnemiesDefeated || 0);
+      if (killDiff !== 0) return killDiff;
+      return a.updatedAt.localeCompare(b.updatedAt);
+    });
+
+    const entries: GlobalLeaderboardEntry[] = signedInUsers.slice(0, 50).map((u, idx) => ({
+      rank: idx + 1,
+      username: u.username,
+      equippedSkin: u.progress.equippedSkin || 'solar_default',
+      bestScore: Math.max(0, Math.floor(u.progress.stats.bestScore || 0)),
+      highestWave: Math.max(1, Math.floor(u.progress.stats.highestWave || 1)),
+      victories: Math.max(0, Math.floor(u.progress.stats.victories || 0)),
+      totalEnemiesDefeated: Math.max(0, Math.floor(u.progress.stats.totalEnemiesDefeated || 0)),
+      updatedAt: u.updatedAt,
+    }));
+
+    res.json({ entries });
+  });
+
+  app.get('/api/auth/username-available', (req: Request, res: Response) => {
+    const rawUsername = typeof req.query.username === 'string' ? req.query.username.trim() : '';
+    if (!USERNAME_RE.test(rawUsername)) {
+      res.json({ available: false, valid: false });
+      return;
+    }
+    const probeKey = `${req.ip || 'local'}:probe`;
+    const now = Date.now();
+    const probeEntry = authFailures.get(probeKey);
+    if (probeEntry && now <= probeEntry.resetAt && probeEntry.count >= 60) {
+      res.status(429).json({ error: 'Too many username checks. Please wait a moment.' });
+      return;
+    }
+    if (!probeEntry || now > probeEntry.resetAt) {
+      authFailures.set(probeKey, { count: 1, resetAt: now + 60 * 1000 });
+    } else {
+      probeEntry.count += 1;
+    }
+
+    const store = loadStore();
+    const key = rawUsername.toLowerCase();
+    const existing = Object.values(store.users).find((u) => u.usernameKey === key);
+    res.json({ available: !existing, valid: true });
   });
 
   app.post('/api/auth/register', async (req: Request, res: Response) => {
@@ -209,7 +353,7 @@ async function startServer() {
       return;
     }
 
-    const rateKey = `${req.ip || 'local'}:${creds.username.toLowerCase()}`;
+    const rateKey = `${req.ip || 'local'}:signup`;
     if (!checkRateLimit(rateKey)) {
       res.status(429).json({ error: 'Too many attempts. Please wait a few minutes.' });
       return;
@@ -219,7 +363,11 @@ async function startServer() {
     const key = creds.username.toLowerCase();
     const existing = Object.values(store.users).find((u) => u.usernameKey === key);
     if (existing) {
-      res.status(409).json({ error: 'That pilot callsign is already registered. Sign in instead.' });
+      recordAuthFailure(rateKey);
+      res.status(409).json({
+        code: 'USERNAME_TAKEN',
+        error: 'That username is already taken by another pilot. Please choose a different username to sign up.',
+      });
       return;
     }
 
@@ -244,6 +392,7 @@ async function startServer() {
     await saveStore(store);
 
     const token = signToken({ uid: id, username: user.username, exp: Date.now() + TOKEN_TTL_MS });
+    setPilotSessionCookie(res, token);
     res.status(201).json({
       token,
       user: { id: user.id, username: user.username },
@@ -284,6 +433,7 @@ async function startServer() {
     }
 
     const token = signToken({ uid: user.id, username: user.username, exp: Date.now() + TOKEN_TTL_MS });
+    setPilotSessionCookie(res, token);
     res.json({
       token,
       user: { id: user.id, username: user.username },
@@ -291,9 +441,35 @@ async function startServer() {
     });
   });
 
-  app.get('/api/auth/session', requireAuth, (req: AuthedRequest, res: Response) => {
-    const user = req.authUser!;
+  app.post('/api/auth/logout', (req: Request, res: Response) => {
+    if (!checkRequestOriginOrHeader(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    clearPilotSessionCookie(res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/session', (req: Request, res: Response) => {
+    const resolved = resolvePilotAuth(req);
+    if (!resolved.user) {
+      if (resolved.hadInvalidCookie) {
+        clearPilotSessionCookie(res);
+      }
+      res.json({
+        authenticated: false,
+        token: null,
+        user: null,
+        progress: null,
+      });
+      return;
+    }
+    const user = resolved.user;
+    const freshToken = signToken({ uid: user.id, username: user.username, exp: Date.now() + TOKEN_TTL_MS });
+    setPilotSessionCookie(res, freshToken);
     res.json({
+      authenticated: true,
+      token: freshToken,
       user: { id: user.id, username: user.username },
       progress: user.progress,
     });
@@ -323,10 +499,184 @@ async function startServer() {
     res.json({ progress: merged });
   });
 
+  const findUserByUsername = (store: ProfileStore, username: string): StoredUser | undefined => {
+    const key = username.trim().toLowerCase();
+    return Object.values(store.users).find((u) => u.usernameKey === key);
+  };
+
+  const buildFriendsSnapshot = (store: ProfileStore, user: StoredUser): FriendsSnapshot => {
+    const byKey = new Map<string, StoredUser>();
+    for (const u of Object.values(store.users)) {
+      byKey.set(u.usernameKey, u);
+    }
+    const friends = (user.friends || [])
+      .map((k) => byKey.get(k))
+      .filter((u): u is StoredUser => Boolean(u))
+      .map((f) => {
+        const presence = multiplayer.getPilotPresence(f.username);
+        return {
+          username: f.username,
+          equippedSkin: f.progress?.equippedSkin || 'solar_default',
+          bestScore: Math.max(0, Math.floor(f.progress?.stats?.bestScore || 0)),
+          online: presence.online,
+          inRoomCode: presence.inRoomCode,
+        };
+      })
+      .sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username));
+
+    const incomingRequests = (user.friendRequestsIn || [])
+      .map((k) => byKey.get(k)?.username)
+      .filter((n): n is string => Boolean(n));
+    const outgoingRequests = (user.friendRequestsOut || [])
+      .map((k) => byKey.get(k)?.username)
+      .filter((n): n is string => Boolean(n));
+
+    return { friends, incomingRequests, outgoingRequests };
+  };
+
+  app.get('/api/friends', requireAuth, (req: AuthedRequest, res: Response) => {
+    const store = loadStore();
+    const me = store.users[req.authUser!.id];
+    if (!me) {
+      res.status(401).json({ error: 'Account not found' });
+      return;
+    }
+    res.json(buildFriendsSnapshot(store, me));
+  });
+
+  app.post('/api/friends/request', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const targetRaw =
+      req.body && typeof (req.body as { username?: unknown }).username === 'string'
+        ? (req.body as { username: string }).username.trim()
+        : '';
+    if (!USERNAME_RE.test(targetRaw)) {
+      res.status(400).json({ error: 'Enter a valid 3–24 character pilot username.' });
+      return;
+    }
+
+    const store = loadStore();
+    const me = store.users[req.authUser!.id];
+    const target = findUserByUsername(store, targetRaw);
+    if (!me) {
+      res.status(401).json({ error: 'Account not found' });
+      return;
+    }
+    if (!target) {
+      res.status(404).json({ error: `No registered pilot found named "${targetRaw}".` });
+      return;
+    }
+    if (target.id === me.id) {
+      res.status(400).json({ error: 'You cannot add yourself as a friend.' });
+      return;
+    }
+
+    me.friends = me.friends || [];
+    me.friendRequestsIn = me.friendRequestsIn || [];
+    me.friendRequestsOut = me.friendRequestsOut || [];
+    target.friends = target.friends || [];
+    target.friendRequestsIn = target.friendRequestsIn || [];
+    target.friendRequestsOut = target.friendRequestsOut || [];
+
+    if (me.friends.includes(target.usernameKey)) {
+      res.json(buildFriendsSnapshot(store, me));
+      return;
+    }
+
+    // Mutual friend request auto-accepts immediately
+    if (me.friendRequestsIn.includes(target.usernameKey)) {
+      me.friendRequestsIn = me.friendRequestsIn.filter((k) => k !== target.usernameKey);
+      target.friendRequestsOut = target.friendRequestsOut.filter((k) => k !== me.usernameKey);
+      if (!me.friends.includes(target.usernameKey)) me.friends.push(target.usernameKey);
+      if (!target.friends.includes(me.usernameKey)) target.friends.push(me.usernameKey);
+    } else {
+      if (me.friends.length + me.friendRequestsOut.length >= 60) {
+        res.status(400).json({ error: 'Friends list limit reached.' });
+        return;
+      }
+      if (!me.friendRequestsOut.includes(target.usernameKey)) {
+        me.friendRequestsOut.push(target.usernameKey);
+      }
+      if (!target.friendRequestsIn.includes(me.usernameKey)) {
+        target.friendRequestsIn.push(me.usernameKey);
+      }
+    }
+
+    await saveStore(store);
+    res.json(buildFriendsSnapshot(store, me));
+  });
+
+  app.post('/api/friends/accept', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const targetRaw =
+      req.body && typeof (req.body as { username?: unknown }).username === 'string'
+        ? (req.body as { username: string }).username.trim()
+        : '';
+    if (!USERNAME_RE.test(targetRaw)) {
+      res.status(400).json({ error: 'Invalid pilot username.' });
+      return;
+    }
+
+    const store = loadStore();
+    const me = store.users[req.authUser!.id];
+    const target = findUserByUsername(store, targetRaw);
+    if (!me || !target) {
+      res.status(404).json({ error: 'Pilot not found.' });
+      return;
+    }
+
+    me.friends = me.friends || [];
+    me.friendRequestsIn = (me.friendRequestsIn || []).filter((k) => k !== target.usernameKey);
+    me.friendRequestsOut = (me.friendRequestsOut || []).filter((k) => k !== target.usernameKey);
+    target.friends = target.friends || [];
+    target.friendRequestsIn = (target.friendRequestsIn || []).filter((k) => k !== me.usernameKey);
+    target.friendRequestsOut = (target.friendRequestsOut || []).filter((k) => k !== me.usernameKey);
+
+    if (!me.friends.includes(target.usernameKey)) me.friends.push(target.usernameKey);
+    if (!target.friends.includes(me.usernameKey)) target.friends.push(me.usernameKey);
+
+    await saveStore(store);
+    res.json(buildFriendsSnapshot(store, me));
+  });
+
+  app.post('/api/friends/remove', requireAuth, async (req: AuthedRequest, res: Response) => {
+    const targetRaw =
+      req.body && typeof (req.body as { username?: unknown }).username === 'string'
+        ? (req.body as { username: string }).username.trim()
+        : '';
+    const targetKey = targetRaw.toLowerCase();
+    const store = loadStore();
+    const me = store.users[req.authUser!.id];
+    if (!me) {
+      res.status(401).json({ error: 'Account not found' });
+      return;
+    }
+
+    me.friends = (me.friends || []).filter((k) => k !== targetKey);
+    me.friendRequestsIn = (me.friendRequestsIn || []).filter((k) => k !== targetKey);
+    me.friendRequestsOut = (me.friendRequestsOut || []).filter((k) => k !== targetKey);
+
+    const target = findUserByUsername(store, targetRaw);
+    if (target) {
+      target.friends = (target.friends || []).filter((k) => k !== me.usernameKey);
+      target.friendRequestsIn = (target.friendRequestsIn || []).filter((k) => k !== me.usernameKey);
+      target.friendRequestsOut = (target.friendRequestsOut || []).filter((k) => k !== me.usernameKey);
+    }
+
+    await saveStore(store);
+    res.json(buildFriendsSnapshot(store, me));
+  });
+
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        hmr:
+          process.env.DISABLE_HMR === 'true'
+            ? false
+            : { server, path: '/__vite_hmr' },
+        ws: { server, path: '/__vite_hmr' },
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -338,7 +688,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  server.listen(PORT, '0.0.0.0', () => {
     console.log(`Solar Wing server listening on http://localhost:${PORT}`);
   });
 }
